@@ -1,0 +1,31 @@
+# secrets: keys are read from environment variables only and never belong in the repository
+.env
+.env.*
+!.env.example
+*.key
+*_key
+*_key.txt
+*.pem
+secrets/
+
+# outputs, caches, data that must not be redistributed
+runs/
+results/
+cache/
+websearch_cache/
+bm25_index/
+*.parquet
+*.csv
+*.safetensors
+*.pt
+*.bin
+data/*
+!data/README.md
+!data/browsecomp_eval*_seed*.json
+
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+*.out
+*.log

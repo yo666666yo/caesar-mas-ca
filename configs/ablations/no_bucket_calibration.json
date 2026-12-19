@@ -1,0 +1,4 @@
+{
+  "_comment": "The per-type drift check never fires (start readings are not re-centred, beta is never shrunk).",
+  "drift_min_count": 1000000000
+}

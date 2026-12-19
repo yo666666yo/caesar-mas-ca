@@ -1,0 +1,4 @@
+{
+  "_comment": "Recombined plans reuse each block's readings from its own plan (no re-reading under the pairing).",
+  "reread_under_pairing": false
+}

@@ -1,0 +1,5 @@
+{
+  "_comment": "Every role and every step receives the group-relative team score (as in MATPO / WideSeek-R1).",
+  "planner_credit": "shared",
+  "worker_credit": "shared"
+}

@@ -1,0 +1,5 @@
+{
+  "_comment": "Monte Carlo Worker credit C - V[t]: no bootstrapping from later readings.",
+  "gae_lambda": 1.0,
+  "terminal_weight": 1.0
+}

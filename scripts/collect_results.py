@@ -1,0 +1,43 @@
+"""Print the main table from results/<bench>_<system>_<mode>/result.json (accuracy by the LLM judge, in %).
+
+    python scripts/collect_results.py results
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+
+def load(root, name):
+    path = os.path.join(root, name, "result.json")
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        return json.load(f)
+
+
+def pct(x):
+    return "  --  " if x is None else "{:6.2f}".format(100 * x)
+
+
+def main():
+    root = sys.argv[1] if len(sys.argv) > 1 else "results"
+    systems = [("qwen3", "Qwen3-4B"), ("wideseek", "WideSeek-R1-4b"), ("ours", "CAESAR (ours)")]
+    print("{:16s} | {:>6s} {:>6s} {:>6s} {:>6s} {:>6s} {:>6s} | {:>6s} {:>6s} {:>6s}".format(
+        "Planner", "G-L1", "G-L2", "G-L3", "G-all", "G-ctl", "G-gain", "BC", "BC-ctl", "BCgain"))
+    for key, name in systems:
+        cells = []
+        g, gc = load(root, "gaia_{}_decompose".format(key)), load(root, "gaia_{}_control".format(key))
+        for lv in ("1", "2", "3"):
+            cells.append(pct(g.get("greedy_accuracy_level_" + lv) if g else None))
+        ga, gca = (g or {}).get("greedy_accuracy"), (gc or {}).get("greedy_accuracy")
+        cells += [pct(ga), pct(gca), pct(ga - gca if ga is not None and gca is not None else None)]
+        b, bc = load(root, "browsecomp_{}_decompose".format(key)), load(root, "browsecomp_{}_control".format(key))
+        ba, bca = (b or {}).get("greedy_accuracy"), (bc or {}).get("greedy_accuracy")
+        cells += [pct(ba), pct(bca), pct(ba - bca if ba is not None and bca is not None else None)]
+        print("{:16s} | {} {} {} {} {} {} | {} {} {}".format(name, *cells))
+
+
+if __name__ == "__main__":
+    main()

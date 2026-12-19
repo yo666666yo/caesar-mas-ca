@@ -1,0 +1,5 @@
+{
+  "_comment": "Planner: team score. Worker: one leave-one-out number per report, shared by all of its steps (SHARP-style granularity).",
+  "planner_credit": "shared",
+  "worker_credit": "report"
+}
