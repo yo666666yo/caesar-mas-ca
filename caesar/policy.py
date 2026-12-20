@@ -340,7 +340,9 @@ class Policy:
                 if not torch.isfinite(loss):
                     raise FloatingPointError("non-finite loss")
                 if loss.requires_grad:
-                    loss.backward()
+                    # gradient checkpointing re-runs the forward pass inside backward(): it must take the same path
+                    with explicit_kv_sdpa(self.explicit_kv):
+                        loss.backward()
                 del hidden, loss
             stats["grad_norm"] = self._step(max_grad_norm)
             stats["loss_pi"], stats["loss_v"] = loss_pi_sum, loss_v_sum

@@ -22,6 +22,7 @@ bm25_index/
 data/*
 !data/README.md
 !data/browsecomp_eval*_seed*.json
+!data/bcp_split_seed*.json
 
 __pycache__/
 *.pyc

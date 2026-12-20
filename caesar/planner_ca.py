@@ -299,10 +299,15 @@ def run_chains(chains: Sequence[SwapChain], n_steps: int, logp_fn: BatchFn, y_fn
             k, g, h, new_g, new_h = p
             ok = True
             if use_weights:
-                d = (logp_cache[c][new_g] + logp_cache[c][new_h]
-                     - logp_cache[c][current[c][g]] - logp_cache[c][current[c][h]])
+                old_lp = (logp_cache[c][current[c][g]], logp_cache[c][current[c][h]])
+                new_lp = (logp_cache[c][new_g], logp_cache[c][new_h])
                 u = chains[c].rng.random()
-                ok = d >= 0 or u < math.exp(d)
+                if min(old_lp + new_lp) <= LOGP_FLOOR:
+                    # a plan of probability zero under the sampling distribution: no valid ratio, keep the pairing
+                    ok = False
+                else:
+                    d = sum(new_lp) - sum(old_lp)
+                    ok = d >= 0 or u < math.exp(d)
             if ok:
                 chains[c].apply(k, g, h)
                 current[c][g], current[c][h] = new_g, new_h

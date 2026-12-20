@@ -250,6 +250,15 @@ class ChainTest(unittest.TestCase):
         self.assertEqual(stats["accept_rate"], 0.0)
         self.assertEqual(stats["distinct_states"], 1.0)
 
+    def test_no_swaps_when_the_observed_plan_has_probability_zero(self):
+        # e.g. the Planner's raw text differs from its canonical rendering: fall back to plain group-relative credit
+        chain = PC.SwapChain([2, 2, 2], 2, seed=5)
+        own = chain.contents()
+        _, stats = PC.run_chains([chain], 200, lambda items: [float("-inf")] * len(items),
+                                 lambda items: [1.0] * len(items))
+        self.assertEqual(chain.contents(), own)
+        self.assertEqual(stats["accept_rate"], 0.0)
+
     def test_several_questions_are_batched_and_seeded(self):
         calls = {"logp": 0, "y": 0}
         logp_fn, y_fn = self.fns(calls)

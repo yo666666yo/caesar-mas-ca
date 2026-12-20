@@ -157,6 +157,22 @@ class PolicyTest(unittest.TestCase):
             r = self.Policy(os.path.join(d, "ckpt"), device="cpu", trainable=False, top_k=0, explicit_kv=False)
             self.assertAlmostEqual(r.logprob([prompt], ["answer 1970"])[0], ref, places=5)
 
+    def test_checkpointed_update_with_grouped_query_attention(self):
+        # Qwen3 shape: more query than key/value heads, gradient checkpointing on, and a batch without padding
+        from transformers import AutoTokenizer, Qwen3Config, Qwen3ForCausalLM
+
+        with tempfile.TemporaryDirectory() as d:
+            tok = AutoTokenizer.from_pretrained(self.tmp.name)
+            tok.save_pretrained(d)
+            torch.manual_seed(0)
+            Qwen3ForCausalLM(Qwen3Config(vocab_size=len(tok), hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+                                         num_attention_heads=4, num_key_value_heads=2, head_dim=8)).save_pretrained(d)
+            p = self.Policy(d, lr=1e-2, device="cpu", grad_ckpt=True, explicit_kv=True, top_k=0)
+            prompt = p.chat([{"role": "user", "content": "find the year"}])
+            before = p.logprob([prompt], ["answer 1970"])[0]
+            p.update([(prompt, "answer 1970", 1.0)], [], epochs=2)
+            self.assertGreater(p.logprob([prompt], ["answer 1970"])[0], before)
+
     def test_readout_tokens_must_be_single_tokens(self):
         with self.assertRaises(ValueError):
             self.policy(trainable=False, readout_plus="nolan villeneuve")

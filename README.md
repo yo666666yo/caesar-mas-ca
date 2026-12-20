@@ -5,8 +5,8 @@ CAESAR = **C**redit **A**ssignment for **E**ach **S**earch **A**gent's **R**ole�
 **现状（先读这一段）**
 
 - 没有跑过任何实验，仓库里没有任何结果数字。
-- 不依赖模型的部分（两种 credit 的计算、换报告的 Metropolis 采样、β 和分桶校准、团队编排、证据核查、数据和判分）有 52 个 CPU 单测，全部通过：`python -m unittest discover -s tests -t .`
-- **依赖 torch 的部分（`caesar/policy.py`、`train.py`、`evaluate.py`）没有在写代码的机器上执行过**，那台机器没有 GPU 也没有装 torch。它的更新逻辑沿用了 LLM-MAS 里在 PPU 上跑通的 `search_team/policy.py`，但新加的读数、PPO 裁剪和打分路径都是第一次跑。所以拿到 A100 后请按「三、冒烟测试」的顺序先跑两步，出错把报错发回来。
+- 不依赖模型的部分（两种 credit 的计算、换报告的 Metropolis 采样、β 和分桶校准、团队编排、证据核查、数据和判分）有 CPU 单测，全部通过：`python -m unittest discover -s tests -t .`（共 61 个，含依赖 torch 的 8 个）
+- 依赖 torch 的部分（`policy.py`、`train.py`、`evaluate.py`）2026-12-20 在 CPU 上用一个两层的随机小 Qwen3 跑通了整条流程：真实题目和部分真实语料、训练、中断后续跑、三种评测。其中修掉了一个会让更新步崩溃的 bug。**没有在 GPU 上、也没有用真正的 4B 权重跑过**，显存和耗时都没有实测，Tavily 和 DeepSeek 的真实请求也没有发过。所以拿到 A100 后请先跑第三节的冒烟测试，出错把报错发回来。
 
 ## 一、方法和代码的对应
 
@@ -42,35 +42,43 @@ CAESAR = **C**redit **A**ssignment for **E**ach **S**earch **A**gent's **R**ole�
 9. **前 8 次更新是热身**：β = 0；Worker 的 λ 和 w 从 1 线性降到设定值（读数还没训练时用 C − V[t]，对任意读数都无偏）。
 10. **Worker 个数不奖不罚**：组内基线对所有计划相同，没有按 Worker 数收费或补贴；计划最多 4 行。
 
-## 二、安装
+## 二、安装和下载
+
+需要 Python 3.10 或以上。
 
 ```bash
 git clone https://github.com/yo666666yo/caesar-mas-ca.git && cd caesar-mas-ca
-pip install -r requirements.txt        # torch 2.6 + transformers 4.57.1 + bm25s 0.3.17，和 LLM-MAS 的环境相同
-python -m unittest discover -s tests -t . -v
+pip install -r requirements.txt
+python -m unittest discover -s tests -t .          # 61 个单测，几秒钟，不下载东西
+
+huggingface-cli login                              # 只有 GAIA 需要，先在它的页面上同意条款
+python scripts/download_assets.py --root /data/caesar
+source /data/caesar/paths.sh                       # 设好 MODEL、WIDESEEK、BCP、INDEX、GAIA、BC_CSV、CACHE
 ```
 
-装了 torch 之后，`tests/test_policy_torch.py` 不再跳过，它用一个随机初始化的小模型在 CPU 上检查生成、打分、读数和更新，几秒钟跑完，不下载任何东西。
+`download_assets.py` 下载全部模型和数据，固定训练题划分，并在本地建好 BM25 索引。断了重跑同一条命令，已完成的会跳过。只训练的话用 `--only base bcp corpus index`。全部下完约 18 GB，加上索引约 22 GB。
 
-需要的数据和 LLM-MAS 的 baseline 相同，全部只读：
+| 内容 | 下载地址 | 大小 | 环境变量 |
+|---|---|---|---|
+| 基座权重 Qwen3-4B-Instruct-2507 | https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507 （[ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3-4B-Instruct-2507)） | 8.1 GB | `MODEL` |
+| 对比 Planner 权重 WideSeek-R1-4b | https://huggingface.co/RLinf/WideSeek-R1-4b | 8.1 GB | `WIDESEEK` |
+| 题目 BrowseComp-Plus（830 题，加密） | https://huggingface.co/datasets/Tevatron/browsecomp-plus | 只取题目列，很小 | `BCP` |
+| BM25 语料（100,195 篇） | https://huggingface.co/datasets/Tevatron/browsecomp-plus-corpus | 1.8 GB | `BCP/corpus` |
+| BM25 索引 | 用上面的语料在本地建，见下 | 约 4 GB | `INDEX` |
+| GAIA validation | https://huggingface.co/datasets/gaia-benchmark/GAIA （需同意条款；或加 `--gaia-source modelscope`） | 0.1 MB | `GAIA` |
+| BrowseComp 原版（加密 CSV） | https://openaipublic.blob.core.windows.net/simple-evals/browse_comp_test_set.csv | 1.2 MB | `BC_CSV` |
+| **Ours 的权重** | **还没有**，要先按第四节训练，产物在 `runs/caesar_s1/final_model` | | `OURS` |
 
-| 内容 | 环境变量 | 说明 |
-|---|---|---|
-| 基座模型 | `MODEL` | `Qwen/Qwen3-4B-Instruct-2507` 的本地目录 |
-| BrowseComp-Plus | `BCP` | 含 `echo_bcp_train.parquet`（747 题）、`echo_bcp_test.parquet`（83 题）和 `corpus/` |
-| BM25 索引 | `INDEX` | 没有现成的就建：`python -m caesar.tools build --corpus $BCP/corpus --out $INDEX` |
-| GAIA validation | `GAIA` | `2023/validation/metadata.parquet` |
-| BrowseComp 原版 | `BC_CSV` | 官方加密 CSV，`scripts/prepare_browsecomp.py --download` 会下载 |
-| WideSeek-R1-4b | `WIDESEEK` | HF `RLinf/WideSeek-R1-4b` 的本地目录 |
-
-LLM-MAS 里建好的 BM25 索引（`/mnt/data/search_team/bm25_index`）可以直接用，格式相同。
+- **BM25**：检索用 `bm25s`，不需要 Java 或 Elasticsearch。单独重建：`python -m caesar.tools build --corpus $BCP/corpus --out $INDEX`；试查：`python -m caesar.tools query --index $INDEX "christopher nolan"`。在 1/7 的语料（14,314 篇）上实测建索引 17 秒、内存 2.6 GB，按比例估计全量几分钟、约 18 GB 内存。官方的 [browsecomp-plus-indexes](https://huggingface.co/datasets/Tevatron/browsecomp-plus-indexes) 是 Lucene 格式，这里用不了。
+- **训练题划分**：公开数据只有一个 830 题的 split，所以固定切成 747 训练 / 83 测试，题号在 `data/bcp_split_seed2027.json`。它和实验室服务器上 `browsecomp-plus-echo` 的划分题数相同、题目不同，**不要混用**：BrowseComp 的 300 题是按这份划分排除训练题的，混用时评测会报错退出。
+- **访问不了 huggingface.co** 时，先 `export HF_ENDPOINT=https://hf-mirror.com`（这条没有实测）。
 
 **key 只从环境变量读**：`TAVILY_API_KEY`（联网搜索）和 `DEEPSEEK_API_KEY`（判分）。可以自己 `export`，也可以把 key 放进权限 600 的文件，再设 `TAVILY_KEY_FILE` / `DEEPSEEK_KEY_FILE`，脚本会读进环境变量。key 不出现在命令行参数、日志或仓库里；`.env` 已经在 `.gitignore` 里，`.env.example` 只有变量名。训练不需要任何 key。
 
 ## 三、冒烟测试（先跑这个）
 
 ```bash
-export MODEL=<模型目录> BCP=<browsecomp-plus 目录> INDEX=<bm25 索引目录>
+source /data/caesar/paths.sh
 python -m unittest tests.test_policy_torch -v
 bash scripts/smoke.sh 0
 ```
@@ -80,7 +88,7 @@ bash scripts/smoke.sh 0
 ## 四、训练
 
 ```bash
-export MODEL=... BCP=... INDEX=...
+source /data/caesar/paths.sh
 bash scripts/run_train.sh 0 "1 2 3" &          # 0 号卡，种子 1、2、3 依次跑
 ```
 
@@ -103,20 +111,19 @@ python -m caesar.train --model $MODEL --out runs/caesar_s1 --seed 1 \
 三个系统的 Worker 和 Aggregator 都是同一个模型（默认基座 `$MODEL`），只有写计划的模型不同：Qwen3-4B、WideSeek-R1-4b、Ours。
 
 ```bash
-export MODEL=... WIDESEEK=<WideSeek-R1-4b 目录> OURS=runs/caesar_s1/final_model
-export GAIA=<metadata.parquet> BC_CSV=<browse_comp_test_set.csv> BCP=... CACHE=<共用的搜索缓存目录>
+source /data/caesar/paths.sh
+export OURS=$PWD/runs/caesar_s1/final_model
 export TAVILY_KEY_FILE=... DEEPSEEK_KEY_FILE=...        # 或者直接 export 两个 key
 
-# 第一次：固定 BrowseComp 的 300 题，把生成的 data/browsecomp_eval300_seed2027.json 提交回仓库
-python scripts/prepare_browsecomp.py --csv $BC_CSV --download --exclude-train $BCP --n 300 --seed 2027
+# BrowseComp 的 300 题已经固定在 data/browsecomp_eval300_seed2027.json 里，不用再抽
 
 bash scripts/run_eval.sh 0        # 3 个 Planner × 2 个基准 ×（按计划执行 + 不拆解对照），最后打印主表
 ```
 
 单条命令的写法见 `python -m caesar.evaluate -h`。几点说明：
 
-- **GAIA**：validation 里没有附件的题（按之前的统计是 165 题里的 127 题，以 `result.json` 的 `n_questions` 为准），Tavily 联网搜索，分 Level 报告。主指标是 DeepSeek 判分，同时保留 GAIA 官方的 quasi-exact match（`greedy_accuracy_rule`）。
-- **BrowseComp**：原版 1,266 题里随机取 300 题，种子 2027。BrowseComp-Plus 的题来自 BrowseComp，所以先去掉 747 道训练题再抽，去掉了多少题记在 JSON 的 `excluded_as_training_overlap` 里。抽取用 `sha256("<seed>:<行号>")` 排序，不依赖 Python 版本。JSON 里只有种子和官方 CSV 的行号，没有解密后的题目。判分用 BrowseComp 官方的 grader 模板，模型是 DeepSeek（默认 `deepseek-v4-pro`，`--judge-model` 可改）。
+- **GAIA**：validation 里没有附件的 127 题（Level 1/2/3 为 42/66/19），Tavily 联网搜索，分 Level 报告。主指标是 DeepSeek 判分，同时保留 GAIA 官方的 quasi-exact match（`greedy_accuracy_rule`）。
+- **BrowseComp**：原版 1,266 题里随机取 300 题，种子 2027。BrowseComp-Plus 的 830 题全部来自 BrowseComp，所以先去掉 747 道训练题，再从剩下的 519 题里抽，去掉了多少题记在 JSON 的 `excluded_as_training_overlap` 里。抽取用 `sha256("<seed>:<行号>")` 排序，不依赖 Python 版本。JSON 里只有种子和官方 CSV 的行号，没有解密后的题目。判分用 BrowseComp 官方的 grader 模板，模型是 DeepSeek（默认 `deepseek-v4-pro`，`--judge-model` 可改）。
 - **WideSeek-R1-4b** 的基座是带思考的 `Qwen/Qwen3-4B`，脚本默认给它加 `--planner-thinking --planner-max-new 1024`，解析计划前去掉 `<think>` 段。三个 Planner 用同一段 Planner prompt。不想让它思考就设 `WIDESEEK_FLAGS=""`。
 - **不拆解对照**（`--mode control`）：Planner 照常写计划，只取它的行数 n，然后派 n 个 Worker 各自直接搜原题，步数上限相同。「按计划执行 − 对照」就是拆解增益。
 - **推理时剪枝**：`--worker-model $OURS --prune-threshold <阈值>`，起点读数低于阈值的子任务不执行（每份计划至少留读数最高的一行）。读数是训练出来的，所以 Worker 模型要用我们的 checkpoint。`result.json` 的 `greedy_cost` 里有每题实际执行的 Worker 数、工具调用数和生成 token 数。
@@ -153,7 +160,7 @@ bash scripts/run_eval.sh 0        # 3 个 Planner × 2 个基准 ×（按计划�
 | 更新次数、学习率、梯度裁剪 | `updates`、`lr`、`max_grad_norm` | 90、1e-6、1.0 |
 | 基座模型 | — | Qwen3-4B-Instruct-2507，全参，三个角色共享 |
 | 训练数据 | — | BrowseComp-Plus 训练集 747 题，本地 BM25（语料 100,195 篇） |
-| GAIA 子集 | — | validation 无附件题（预期 127 题），联网搜索 |
+| GAIA 子集 | — | validation 无附件题，127 题，联网搜索 |
 | BrowseComp 子集 | `--n`、`--subset-seed` | 300 题，种子 2027，先排除训练题 |
 | 判分 | — | DeepSeek（`deepseek-v4-pro`），BrowseComp 官方 grader 模板 |
 | 搜索 | — | Tavily `search`（basic）和 `extract` |
@@ -189,7 +196,7 @@ bash scripts/run_eval.sh 0        # 3 个 Planner × 2 个基准 ×（按计划�
 
 ## 九、交回什么
 
-每条曲线的 `config.json`、`log.jsonl`、`dev.jsonl`、`samples.jsonl`，每次评测的 `result.json`、`per_question.json` 和轨迹 jsonl，不要权重。另外请提交 `data/browsecomp_eval300_seed2027.json`。失败或中途停止的种子也保留并注明。
+每条曲线的 `config.json`、`log.jsonl`、`dev.jsonl`、`samples.jsonl`，每次评测的 `result.json`、`per_question.json` 和轨迹 jsonl，不要权重。失败或中途停止的种子也保留并注明。
 
 ## 十、目录
 
@@ -206,6 +213,6 @@ caesar/
   tools.py        Tavily 搜索 / 本地 BM25      data.py  数据集      judge.py  判分
   config.py       全部超参
 configs/          default.json 和消融配置
-scripts/          smoke.sh、run_train.sh、run_eval.sh、prepare_browsecomp.py、collect_results.py
-tests/            CPU 单测（52 个不需要 torch，另有 7 个需要 torch）
+scripts/          download_assets.py、smoke.sh、run_train.sh、run_eval.sh、prepare_browsecomp.py、collect_results.py
+tests/            CPU 单测（61 个，其中 8 个需要 torch）
 ```
