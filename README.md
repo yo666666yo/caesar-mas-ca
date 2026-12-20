@@ -109,7 +109,15 @@ python -m caesar.train --model $MODEL --out runs/caesar_s1 --seed 1 \
 
 ## 五、评测（只换 Planner）
 
-三个系统的 Worker 和 Aggregator 都是同一个模型（默认基座 `$MODEL`），只有写计划的模型不同：Qwen3-4B、WideSeek-R1-4b、Ours。
+主实验比较三个系统：
+
+| 系统 | Planner | Worker |
+|---|---|---|
+| `qwen3` | 基座 Qwen3-4B（`$MODEL`） | 基座 Qwen3-4B（`$MODEL`） |
+| `wideseek` | WideSeek-R1-4b（`$WIDESEEK`） | 基座 Qwen3-4B（`$MODEL`） |
+| `ours` | 我们训练后的模型（`$OURS`） | 我们训练后的模型（`$OURS`） |
+
+每个系统的 Aggregator 和它的 Worker 用同一个模型。`ours` 同时换了 Planner 和 Worker，要分清两种角色各贡献多少，再跑 `SYSTEMS="ours_planner ours_worker" bash scripts/run_eval.sh 0`（只换 Planner、只换 Worker），对应论文的角色互换表。
 
 ```bash
 source /data/caesar/paths.sh
@@ -118,7 +126,7 @@ export TAVILY_KEY_FILE=... DEEPSEEK_KEY_FILE=...        # 或者直接 export �
 
 # BrowseComp 的 300 题已经固定在 data/browsecomp_eval300_seed2027.json 里，不用再抽
 
-bash scripts/run_eval.sh 0        # 3 个 Planner × 2 个基准 ×（按计划执行 + 不拆解对照），最后打印主表
+bash scripts/run_eval.sh 0        # 3 个系统 × 2 个基准 ×（按计划执行 + 不拆解对照），最后打印主表
 ```
 
 单条命令的写法见 `python -m caesar.evaluate -h`。几点说明：
@@ -126,7 +134,7 @@ bash scripts/run_eval.sh 0        # 3 个 Planner × 2 个基准 ×（按计划�
 - **GAIA**：validation 里没有附件的 127 题（Level 1/2/3 为 42/66/19），Tavily 联网搜索，分 Level 报告。主指标是 DeepSeek 判分，同时保留 GAIA 官方的 quasi-exact match（`greedy_accuracy_rule`）。
 - **BrowseComp**：原版 1,266 题里随机取 300 题，种子 2027。BrowseComp-Plus 的 830 题全部来自 BrowseComp，所以先去掉 747 道训练题，再从剩下的 519 题里抽，去掉了多少题记在 JSON 的 `excluded_as_training_overlap` 里。抽取用 `sha256("<seed>:<行号>")` 排序，不依赖 Python 版本。JSON 里只有种子和官方 CSV 的行号，没有解密后的题目。判分用 BrowseComp 官方的 grader 模板，模型是 DeepSeek（默认 `deepseek-v4-pro`，`--judge-model` 可改）。
 - **WideSeek-R1-4b** 的基座是带思考的 `Qwen/Qwen3-4B`，脚本默认给它加 `--planner-thinking --planner-max-new 1024`，解析计划前去掉 `<think>` 段。三个 Planner 用同一段 Planner prompt。不想让它思考就设 `WIDESEEK_FLAGS=""`。
-- **不拆解对照**（`--mode control`）：Planner 照常写计划，只取它的行数 n，然后派 n 个 Worker 各自直接搜原题，步数上限相同。「按计划执行 − 对照」就是拆解增益。
+- **不拆解对照**（`--mode control`）：Planner 照常写计划，只取它的行数 n，然后派 n 个 Worker 各自直接搜原题，步数上限相同。它只用于评估时的附加分析（论文附录），训练时的 Planner credit 不用它：credit 衡量的是一份计划相对于同一道题其他采样计划的表现。
 - **推理时剪枝**：`--worker-model $OURS --prune-threshold <阈值>`，起点读数低于阈值的子任务不执行（每份计划至少留读数最高的一行）。读数是训练出来的，所以 Worker 模型要用我们的 checkpoint。`result.json` 的 `greedy_cost` 里有每题实际执行的 Worker 数、工具调用数和生成 token 数。
 - 搜索结果按请求内容缓存在 `$CACHE`，所有系统共用一个目录，同一个 query 看到的网页就是同一份，重跑不会再发请求。
 - 解码是 greedy；`--samples 4` 另加 4 次采样（avg@4、pass@4）。

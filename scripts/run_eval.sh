@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
-# The main table: three Planners (Qwen3-4B, WideSeek-R1-4b, ours) with the same Workers and Aggregator, on GAIA and
-# on the fixed 300 BrowseComp questions, each in decompose and in control (no-decomposition) mode.
+# The main table, on GAIA and on the fixed 300 BrowseComp questions, each in decompose and in control mode:
+#   qwen3         Planner $MODEL     Workers $MODEL
+#   wideseek      Planner $WIDESEEK  Workers $MODEL
+#   ours          Planner $OURS      Workers $OURS
+# The Aggregator is always played by the model of the Workers. Two more systems separate the roles (Table "roles"):
+#   ours_planner  Planner $OURS      Workers $MODEL
+#   ours_worker   Planner $MODEL     Workers $OURS
 #   MODEL=<Qwen3-4B-Instruct-2507> WIDESEEK=<WideSeek-R1-4b> OURS=<runs/caesar_s1/final_model> \
 #   GAIA=<metadata.parquet> BC_CSV=<browse_comp_test_set.csv> BCP=<browsecomp-plus dir> CACHE=<shared cache dir> \
 #   bash scripts/run_eval.sh <gpu>
 # Keys: TAVILY_API_KEY and DEEPSEEK_API_KEY in the environment (or *_KEY_FILE, see scripts/env.sh).
-# Optional: WORKER (model of the Workers and the Aggregator, default $MODEL), SYSTEMS (default "qwen3 wideseek ours"),
+# Optional: SYSTEMS (default "qwen3 wideseek ours"; add "ours_planner ours_worker" for the role table),
 #           BENCHES (default "gaia browsecomp"), MODES (default "decompose control"), EXTRA (more arguments).
 set -u
 . "$(dirname "$0")/env.sh"
 need MODEL CACHE TAVILY_API_KEY DEEPSEEK_API_KEY
 GPU=${1:-0}
-WORKER=${WORKER:-$MODEL}
 SYSTEMS=${SYSTEMS:-"qwen3 wideseek ours"}
 BENCHES=${BENCHES:-"gaia browsecomp"}
 MODES=${MODES:-"decompose control"}
@@ -28,16 +32,18 @@ for bench in $BENCHES; do
   esac
   for system in $SYSTEMS; do
     case $system in
-      qwen3)    planner=$MODEL; flags="" ;;
-      wideseek) need WIDESEEK; planner=$WIDESEEK; flags=$WIDESEEK_FLAGS ;;
-      ours)     need OURS; planner=$OURS; flags="" ;;
+      qwen3)        planner=$MODEL; worker=$MODEL; flags="" ;;
+      wideseek)     need WIDESEEK; planner=$WIDESEEK; worker=$MODEL; flags=$WIDESEEK_FLAGS ;;
+      ours)         need OURS; planner=$OURS; worker=$OURS; flags="" ;;
+      ours_planner) need OURS; planner=$OURS; worker=$MODEL; flags="" ;;
+      ours_worker)  need OURS; planner=$MODEL; worker=$OURS; flags="" ;;
       *) echo "unknown system $system" >&2; exit 1 ;;
     esac
     for mode in $MODES; do
       out="$RESULTS/${bench}_${system}_${mode}"
       [ -e "$out/result.json" ] && continue
       echo "[$(date -u +%FT%TZ)] $bench $system $mode"
-      CUDA_VISIBLE_DEVICES=$GPU $PY -m caesar.evaluate $data --planner-model "$planner" --worker-model "$WORKER" \
+      CUDA_VISIBLE_DEVICES=$GPU $PY -m caesar.evaluate $data --planner-model "$planner" --worker-model "$worker" \
         --mode "$mode" --search tavily --cache "$CACHE" --judge deepseek --out "$out" $flags $EXTRA \
         > "$out.out" 2>&1 || echo "FAILED: see $out.out" >&2
     done
