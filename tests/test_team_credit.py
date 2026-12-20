@@ -19,6 +19,7 @@ from caesar import planner_ca as PC
 from caesar import prompts as PR
 from caesar import team as T
 from caesar.config import Config
+from caesar.generation import Generated, cut_at_stop, sampled_tokens
 from caesar.tools import StaticTools
 
 DOCS = {"d1": "Christopher Nolan was born on 30 July 1970 in London England.",
@@ -28,6 +29,18 @@ QUESTION = "How many years apart were Nolan and Villeneuve born?"
 PLANS = ["1. Nolan born\n2. Villeneuve born",          # both lines useful
          "1. Nolan born\n2. Oscars awarded",           # second line useless
          "1. Nolan born (guess)\n2. Villeneuve born"]  # first Worker invents its quote
+
+
+END = 0
+
+
+def toks(text, stop=True):
+    """One token per character, then the end token."""
+    return tuple(ord(ch) for ch in text) + ((END,) if stop else ())
+
+
+def reply(text, stopped=True):
+    return Generated(text, toks(text, stopped), stopped)
 
 
 class FakeModel:
@@ -61,16 +74,20 @@ class FakeModel:
                     quote = quote.replace("1970", "1971")
                 out.append('<report>\nFinding: see the quote.\nEvidence: "{}" [{}]\nCandidate answer: unknown\n'
                            '</report>'.format(quote, docid))
-        return out
+        return [t if isinstance(t, Generated) else reply(t) for t in out]
 
-    def logprob(self, prompts, completions, add_eos=False, temperature=1.0, top_k=0):
+    completion_ids = staticmethod(toks)
+
+    def sample_logprob(self, prompts, token_ids):
+        self.scored = getattr(self, "scored", []) + [tuple(t) for t in token_ids]
+        return [-0.01 * len(t) for t in token_ids]      # every recombination is about as likely
+
+    def logprob(self, prompts, completions):
         self.logprob_calls += len(prompts)
         out = []
         for p, c in zip(prompts, completions):
-            if c.startswith("<answer>"):
-                out.append(math.log(0.1 + 0.4 * ("1970" in p) + 0.4 * ("1967" in p)))
-            else:
-                out.append(-0.01 * len(c))          # a plan: every recombination is about as likely
+            assert c.startswith("<answer>")         # the plain model only scores the reference answer
+            out.append(math.log(0.1 + 0.4 * ("1970" in p) + 0.4 * ("1967" in p)))
         return out
 
     def read(self, contexts):
@@ -105,7 +122,6 @@ class TeamTest(unittest.TestCase):
     def test_plan_steps_and_reports(self):
         a, b, c = self.group
         self.assertEqual(a.lines, ["Nolan born", "Villeneuve born"])
-        self.assertTrue(a.canonical)
         self.assertEqual([s.kind for s in a.blocks[0].steps], ["search", "report"])
         self.assertEqual([blk.status for blk in a.blocks], [E.VERIFIED, E.VERIFIED])
         self.assertEqual([blk.status for blk in c.blocks], [E.FABRICATED, E.VERIFIED])
@@ -137,9 +153,9 @@ class TeamTest(unittest.TestCase):
         class Stubborn(FakeModel):
             def generate(self, prompts, max_new, greedy=False):
                 if "You lead" in prompts[0]:
-                    return ["I think we should just search."] * len(prompts)
-                return ["<search>Nolan born</search>" if "Hand in your <report> now" not in p
-                        else "nothing found" for p in prompts]
+                    return [reply("I think we should just search.")] * len(prompts)
+                return [reply("<search>Nolan born</search>" if "Hand in your <report> now" not in p
+                              else "nothing found") for p in prompts]
         cfg = make_cfg()
         r = T.Rollout("q", QUESTION, "3")
         model = Stubborn()
@@ -243,6 +259,45 @@ class CreditTest(unittest.TestCase):
         self.assertGreater(planners["1. Nolan born\n2. Villeneuve born"], planners["1. Nolan born\n2. Oscars awarded"])
         # credits over all recombined plans still sum to zero (group-relative in every state)
         self.assertAlmostEqual(sum(planners.values()), 0.0, places=6)
+
+    def test_training_uses_the_sampled_tokens(self):
+        extra = reply("Plan:\n1. Nolan born\n2. Oscars awarded")                    # text around the lines
+        cut = reply("1. Nolan born (guess)\n2. Villeneuve born", stopped=False)      # length limit: no end token
+        other = Generated(PLANS[0], (7, 8, 9, END), True)                           # same text, split differently
+        plans = [PLANS[0], PLANS[1], extra, cut, other]
+        model, cfg = FakeModel(plans), make_cfg(n_swaps=300, plans_per_question=5)
+        group = rollout_group(model, cfg, 5)
+        long_step = group[0].blocks[0].steps[1]
+        long_step.completion = reply(str(long_step.completion), stopped=False)
+        ps, _, info = CR.assign_credit([group], model, cfg, CR.CreditState(cfg), update=5, source="corpus")
+        self.assertEqual([r.canonical for r in group], [True, True, False, False, False])
+        self.assertEqual((info["swap"]["frozen"], info["plans_cut"], info["worker_steps_cut"]), (3, 1, 1))
+        planner = [s for s in ps if s.role == "planner"]
+        tokens = [s.tokens for s in planner]
+        self.assertEqual(len(tokens), len(set(tokens)))
+        for raw in (extra, cut, other):                      # trained exactly as sampled
+            self.assertIn(raw.token_ids, tokens)
+            self.assertNotIn(raw.token_ids, model.scored)    # and never part of a swap
+        self.assertNotIn(toks(str(cut)), tokens)             # no end token is invented for the plan that was cut
+        self.assertEqual({t for t in tokens} - {extra.token_ids, cut.token_ids, other.token_ids}, set(model.scored))
+        workers = [s for s in ps if s.role == "worker"]
+        self.assertEqual(workers[1].tokens, toks(str(long_step.completion), stop=False))
+        self.assertTrue(all(s.tokens[-1] == END for s in workers[2:]))
+
+    def test_a_plan_longer_than_the_limit_is_never_entered(self):
+        model, cfg = FakeModel(["1. Nolan born in which year\n2. Oscars", "1. Nolan\n2. Villeneuve born when"]), None
+        cfg = make_cfg(n_swaps=200, plans_per_question=2, max_new_planner=39)
+        group = rollout_group(model, cfg, 2)
+        ps, _, info = CR.assign_credit([group], model, cfg, CR.CreditState(cfg), update=5, source="corpus")
+        self.assertTrue(all(r.canonical for r in group))
+        self.assertGreater(max(len(t) for t in model.scored), 39)
+        self.assertLessEqual(max(len(s.tokens) for s in ps if s.role == "planner"), 39)
+
+    def test_generation_records(self):
+        self.assertEqual(cut_at_stop([5, 6, 2, 9, 9], [2, 9]), ((5, 6, 2), True))
+        self.assertEqual(cut_at_stop([5, 6, 7], [2, 9]), ((5, 6, 7), False))
+        with self.assertRaises(TypeError):
+            sampled_tokens("plain text has no sampled tokens")
 
     def test_ablation_modes(self):
         _, _, (a, b, c), _, ps, vs, info = self.run_credit(planner_credit="shared", worker_credit="shared")

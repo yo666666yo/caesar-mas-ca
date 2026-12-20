@@ -4,10 +4,12 @@ One causal language model plays every role (the role is the prompt) and also pro
 vocabulary entries are never sampled, and the difference of their logits at the end of a reading context is the
 reading (the SAPO parameterisation). There is no critic network.
 
-    generate(prompts, max_new, greedy)                      sampling with temperature / top-k, reserved tokens suppressed
-    logprob(prompts, completions, add_eos, temperature, top_k)   sum of token log-probabilities, forward only
-    read(contexts)                                          readings, forward only
-    update(policy_samples, value_samples, ...)              PPO clipped objective + reading regression
+    generate(prompts, max_new, greedy)          sampling with temperature / top-k, reserved tokens suppressed; returns
+                                                the text with the sampled tokens and the stop reason (Generated)
+    sample_logprob(prompts, token_ids)          log-probability of tokens under that same sampling distribution
+    logprob(prompts, completions)               log-probability of a text under the plain model (team score)
+    read(contexts)                              readings, forward only
+    update(policy_samples, value_samples, ...)  PPO clipped objective under the sampling distribution + reading regression
 
 Full-parameter training as in the lab's earlier runs: the bf16 model lives on the GPU; with offload=True the fp32
 master weights and the AdamW moments live in (pinned) CPU memory, and the optimiser step runs there.
@@ -22,10 +24,10 @@ from unittest.mock import patch
 
 import torch
 
+from .generation import Generated, cut_at_stop
 from .policy_batches import budget_batches
 
 MASTER_FILE = "master_fp32.pt"
-MAX_COMPLETION = 384
 
 
 @contextmanager
@@ -79,6 +81,9 @@ class Policy:
         self.readout_scale = readout_scale
         self.read_ids = [self._single_token(readout_plus), self._single_token(readout_minus)]
         assert self.read_ids[0] != self.read_ids[1]
+        declared = getattr(self.model.generation_config, "eos_token_id", None)      # Qwen3 declares two end tokens
+        declared = declared if isinstance(declared, (list, tuple)) else [declared]
+        self.eos_ids = sorted({int(t) for t in [self.tok.eos_token_id, *declared] if t is not None})
         self.model.config.use_cache = False
         if self.grad_ckpt:
             self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -132,7 +137,7 @@ class Policy:
 
     # ---- generation -------------------------------------------------------------------------------------------
     @torch.no_grad()
-    def generate(self, prompts: List[str], max_new: int, greedy: bool = False) -> List[str]:
+    def generate(self, prompts: List[str], max_new: int, greedy: bool = False) -> List[Generated]:
         if not prompts:
             return []
         model = self.model
@@ -143,7 +148,7 @@ class Policy:
         model.config.use_cache = True
         self.tok.padding_side = "left"
         ids = [self._encode(p) for p in prompts]
-        out: List[Optional[str]] = [None] * len(prompts)
+        out: List[Optional[Generated]] = [None] * len(prompts)
         sample = dict(do_sample=False) if greedy else dict(do_sample=True, temperature=self.temperature,
                                                            top_k=self.top_k, top_p=1.0)
         try:
@@ -165,7 +170,8 @@ class Policy:
         try:
             with explicit_kv_sdpa(self.explicit_kv):
                 gen = self.model.generate(**enc, max_new_tokens=max_new, pad_token_id=self.tok.pad_token_id,
-                                          use_cache=True, suppress_tokens=list(self.read_ids), **sample)
+                                          eos_token_id=self.eos_ids, use_cache=True, repetition_penalty=1.0,
+                                          suppress_tokens=list(self.read_ids), **sample)
         except RuntimeError as exc:
             if len(chunk_ids) == 1:
                 raise
@@ -176,36 +182,73 @@ class Policy:
             half = len(chunk_ids) // 2
             return (self._generate_chunk(chunk_ids[:half], max_new, sample)
                     + self._generate_chunk(chunk_ids[half:], max_new, sample))
-        return self.tok.batch_decode(gen[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+        rows = [cut_at_stop(row, self.eos_ids) for row in gen[:, enc["input_ids"].shape[1]:].tolist()]
+        texts = self.tok.batch_decode([list(ids) for ids, _ in rows], skip_special_tokens=True)
+        return [Generated(text, ids, stopped) for text, (ids, stopped) in zip(texts, rows)]
+
+    # ---- the sampling distribution --------------------------------------------------------------------------------
+    # generate(), sample_logprob() and update() all use this one definition: reserved readout tokens removed, logits
+    # divided by the temperature, then everything below the k-th largest logit removed (ties with it are kept).
+    def _sampling_logits(self, h):
+        logits = self.head(h).float()
+        if self.temperature != 1.0:
+            logits = logits / self.temperature
+        logits[:, self.read_ids] = float("-inf")
+        return logits
+
+    def _top_k_mask(self, logits):
+        """True for the tokens that can be sampled; None when there is no truncation."""
+        if not self.top_k or self.top_k >= logits.shape[-1]:
+            return None
+        return logits >= torch.topk(logits, self.top_k, dim=-1).values[:, -1:]
+
+    def _support(self, logits, targets):
+        """The sampleable tokens of every row as a padded index matrix: ((index, valid), targets added by hand).
+        A sampled token can fall just outside the set when it is recomputed, because padding and the KV cache change
+        bf16 logits slightly; it was sampled, so it belongs to the set."""
+        keep = self._top_k_mask(logits)
+        if keep is None:
+            return None, 0
+        added = int((~keep.gather(1, targets[:, None])).sum())
+        keep.scatter_(1, targets[:, None], True)
+        counts = keep.sum(1)
+        r, c = keep.nonzero(as_tuple=True)
+        pos = torch.arange(len(r), device=r.device) - (counts.cumsum(0) - counts)[r]
+        valid = torch.arange(int(counts.max()), device=r.device)[None] < counts[:, None]
+        index = torch.zeros_like(valid, dtype=torch.long)
+        index[r, pos] = c
+        return (index, valid), added
+
+    @staticmethod
+    def _support_logprobs(logits, targets, support):
+        """log-probability of each target when the sampleable set is `support` (None: every token)."""
+        chosen = logits.gather(-1, targets[:, None]).squeeze(-1)
+        if support is not None:
+            index, valid = support
+            logits = logits.gather(1, index).masked_fill(~valid, float("-inf"))
+        return chosen - torch.logsumexp(logits, dim=-1)
 
     # ---- forward-only scoring -----------------------------------------------------------------------------------
-    def _token_logprobs(self, h, targets, temperature: float = 1.0, top_k: int = 0):
-        """log-probability of each target under the (optionally tempered and top-k truncated) next-token
-        distribution, with the reserved readout tokens removed, as in generation."""
+    def _raw_logprobs(self, h, targets):
         logits = self.head(h).float()
-        if temperature != 1.0:
-            logits = logits / temperature
-        if temperature != 1.0 or top_k:
-            logits[:, self.read_ids] = float("-inf")
-        if top_k and top_k < logits.shape[-1]:
-            kth = torch.topk(logits, top_k, dim=-1).values[:, -1:]
-            logits = logits.masked_fill(logits < kth, float("-inf"))
         return logits.gather(-1, targets[:, None]).squeeze(-1) - torch.logsumexp(logits, dim=-1)
 
+    def _sampling_logprobs(self, h, targets):
+        logits = self._sampling_logits(h)
+        keep = self._top_k_mask(logits)
+        if keep is not None:
+            logits = logits.masked_fill(~keep, float("-inf"))
+        return self._support_logprobs(logits, targets, None)
+
     @torch.no_grad()
-    def logprob(self, prompts: Sequence[str], completions: Sequence[str], add_eos: bool = False,
-                temperature: float = 1.0, top_k: int = 0) -> List[float]:
-        """Sum of the log-probabilities of the completion tokens given the prompt (plus the end token when
-        add_eos). With temperature / top_k it is the probability under the distribution that was sampled from;
-        a completion that the truncated distribution cannot produce gets -inf."""
-        eos = self.tok.eos_token if add_eos else ""
-        seqs = [(self._encode(p), self._encode(c + eos)) for p, c in zip(prompts, completions)]
+    def _score(self, seqs: Sequence[Tuple[List[int], List[int]]], token_logprobs) -> List[float]:
+        """Sum over each completion of token_logprobs(hidden states, targets); seqs: (prompt ids, completion ids)."""
         out = [0.0] * len(seqs)
         self.model.eval()
         keep = [i for i, (_, c) in enumerate(seqs) if c]
         for chunk in budget_batches([len(seqs[i][0]) + len(seqs[i][1]) for i in keep], self.gen_tokens):
             chunk = [keep[j] for j in chunk]
-            ids, att = self._pad([seqs[i][0] + seqs[i][1] for i in chunk])
+            ids, att = self._pad([list(seqs[i][0]) + list(seqs[i][1]) for i in chunk])
             hidden = self._hidden(ids, att)
             rows, cols, targets, owner = [], [], [], []
             for b, i in enumerate(chunk):
@@ -220,12 +263,27 @@ class Policy:
                 r = torch.tensor(rows[s:s + 1024], device=self.device)
                 col = torch.tensor(cols[s:s + 1024], device=self.device)
                 tgt = torch.tensor(targets[s:s + 1024], device=self.device)
-                lp = self._token_logprobs(hidden[r, col], tgt, temperature, top_k)
+                lp = token_logprobs(hidden[r, col], tgt)
                 sums.index_add_(0, torch.tensor(owner[s:s + 1024], device=self.device), lp.double())
             for b, i in enumerate(chunk):
                 out[i] = float(sums[b])
             del hidden
         return out
+
+    def logprob(self, prompts: Sequence[str], completions: Sequence[str]) -> List[float]:
+        """Log-probability of a given text under the plain model (temperature 1, no truncation). This is the team
+        score's "probability of the reference answer"; it is NOT the probability of a sampled action."""
+        return self._score([(self._encode(p), self._encode(c)) for p, c in zip(prompts, completions)],
+                           self._raw_logprobs)
+
+    def sample_logprob(self, prompts: Sequence[str], token_ids: Sequence[Sequence[int]]) -> List[float]:
+        """Log-probability that generate() samples exactly these tokens after the prompt; -inf when the truncated
+        distribution cannot produce them."""
+        return self._score([(self._encode(p), list(c)) for p, c in zip(prompts, token_ids)], self._sampling_logprobs)
+
+    def completion_ids(self, text: str) -> Tuple[int, ...]:
+        """The tokens of a text followed by the end token."""
+        return tuple(self._encode(text)) + (int(self.tok.eos_token_id),)
 
     def _readout(self, h):
         w = self.head.weight[self.read_ids].float()
@@ -249,25 +307,28 @@ class Policy:
         return out
 
     # ---- update -----------------------------------------------------------------------------------------------
-    def update(self, policy_samples: Sequence[Tuple[str, str, float]], value_samples: Sequence[Tuple[str, float]],
+    def update(self, policy_samples: Sequence[Tuple[str, Sequence[int], float]], value_samples: Sequence[Tuple[str, float]],
                clip_eps: float = 0.2, epochs: int = 2, value_coef: float = 0.5, max_grad_norm: float = 1.0,
                max_seq_tokens: int = 8192) -> Dict[str, float]:
-        """policy_samples: (prompt, completion, advantage); every token of a completion shares its advantage and
-        a completion counts once whatever its length. value_samples: (reading context, target).
+        """policy_samples: (prompt, sampled token ids, advantage); every token of a completion shares its advantage
+        and a completion counts once whatever its length. The ids are trained on as they are: the end token is in
+        them only if it was sampled, so a reply cut at the length limit gets no stop. value_samples: (reading context, target).
 
         loss = - mean_steps [ mean_tokens min(r * A, clip(r, 1 - eps, 1 + eps) * A) ]  +  value_coef * mean (V - target)^2
 
-        with r the ratio of the current to the pre-update token probability. `epochs` optimiser steps are taken
-        on the batch; in the first one r = 1, so the old log-probabilities are simply recorded there.
+        with r the ratio of the current to the pre-update token probability, both under the distribution that
+        generate() samples from (temperature, top-k, reserved tokens removed). `epochs` optimiser steps are taken on
+        the batch; in the first one r = 1, so the old log-probabilities are simply recorded there, together with the
+        top-k set of every position. Later steps keep that set: it is where the tokens were drawn from, and a set
+        that moves with the parameters would give ratios of exactly 0 without a gradient.
         """
         assert self.trainable, "this Policy was loaded for inference only"
-        eos = self.tok.eos_token
         seqs: List[Tuple[str, List[int], List[int], float]] = []
         skipped = 0
         for p, c, a in policy_samples:
             if abs(a) <= 1e-8:
                 continue
-            pi, ci = self._encode(p), self._encode(c + eos)[:MAX_COMPLETION]
+            pi, ci = self._encode(p), list(c)
             if not pi or not ci or len(pi) + len(ci) > max_seq_tokens:
                 skipped += 1
                 continue
@@ -283,7 +344,9 @@ class Policy:
         n_pi, n_v = max(1, count_pi), max(1, count_v)
         batches = budget_batches([len(s[1]) + len(s[2]) for s in seqs], self.train_tokens,
                                  rows=[len(s[2]) for s in seqs], row_budget=self.row_budget)
-        old: Dict[int, torch.Tensor] = {}
+        old: Dict[int, torch.Tensor] = {}           # per micro-batch: log-probabilities before the update
+        supports: Dict[int, Optional[Tuple]] = {}   # per micro-batch: the top-k sets the tokens were drawn from
+        support_added = 0
         stats = {"loss_pi": 0.0, "loss_v": 0.0, "grad_norm": 0.0, "clip_frac": 0.0, "approx_kl": 0.0}
         self.model.train()
         for epoch in range(epochs):
@@ -293,15 +356,13 @@ class Policy:
             loss_pi_sum = loss_v_sum = 0.0
             clipped = n_tokens = 0
             kl = 0.0
-            for chunk in batches:
+            for j, chunk in enumerate(batches):
                 ids, att = self._pad([seqs[i][1] + seqs[i][2] for i in chunk])
                 hidden = self._hidden(ids, att)
                 rows, cols, targets, adv, inv_len, vrows, vcols, vtargets = [], [], [], [], [], [], [], []
-                spans = []
                 for b, i in enumerate(chunk):
                     kind, p, c, number = seqs[i]
                     if kind == "pi":
-                        spans.append((i, len(rows), len(c)))
                         for t in range(len(c)):
                             rows.append(b)
                             cols.append(len(p) + t - 1)
@@ -315,11 +376,21 @@ class Policy:
                 loss = hidden.new_zeros((), dtype=torch.float32)
                 if rows:
                     h = hidden[torch.tensor(rows, device=self.device), torch.tensor(cols, device=self.device)]
-                    logp = self._token_logprobs(h, torch.tensor(targets, device=self.device))
+                    logits = self._sampling_logits(h)
+                    tgt = torch.tensor(targets, device=self.device)
                     if epoch == 0:
-                        for i, start, n in spans:
-                            old[i] = logp[start:start + n].detach().cpu()
-                    old_lp = torch.cat([old[i] for i, _, _ in spans]).to(self.device)
+                        support, added = self._support(logits.detach(), tgt)
+                        supports[j] = None if support is None else tuple(x.cpu() for x in support)
+                        support_added += added
+                    elif supports[j] is not None:
+                        support = tuple(x.to(self.device) for x in supports[j])
+                    else:
+                        support = None
+                    logp = self._support_logprobs(logits, tgt, support)
+                    del logits
+                    if epoch == 0:
+                        old[j] = logp.detach().cpu()
+                    old_lp = old[j].to(self.device)
                     A = torch.tensor(adv, device=self.device, dtype=torch.float32)
                     w = torch.tensor(inv_len, device=self.device, dtype=torch.float32)
                     ratio = torch.exp(logp - old_lp)
@@ -348,7 +419,8 @@ class Policy:
             stats["loss_pi"], stats["loss_v"] = loss_pi_sum, loss_v_sum
             stats["clip_frac"] = clipped / max(1, n_tokens)
             stats["approx_kl"] = kl / max(1, n_tokens)
-        stats.update({"policy_steps": count_pi, "value_rows": count_v, "skipped": skipped, "epochs": epochs})
+        stats.update({"policy_steps": count_pi, "value_rows": count_v, "skipped": skipped, "epochs": epochs,
+                      "policy_tokens": sum(len(s[2]) for s in seqs), "support_added": support_added})
         return stats
 
     def _step(self, max_grad_norm: float) -> float:

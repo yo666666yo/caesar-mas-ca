@@ -16,8 +16,9 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import evidence as E
 from . import prompts as PR
+from .generation import Generated
 
-GenerateFn = Callable[[List[str], int, bool], List[str]]
+GenerateFn = Callable[[List[str], int, bool], List[Generated]]     # text + sampled tokens + stop reason
 ChatFn = Callable[[List[Dict]], str]
 
 
@@ -27,7 +28,7 @@ class Step:
     """One Worker turn. `n_messages` is the length of the conversation the model saw before it replied."""
     n_messages: int
     prompt: str
-    completion: str
+    completion: str                 # as returned by generate(): carries the sampled tokens (Generated)
     kind: str                       # search | open | report
 
 
@@ -64,9 +65,9 @@ class Rollout:
     question: str
     gold: str
     plan_prompt: str = ""
-    plan_text: str = ""             # what the Planner generated
+    plan_text: str = ""             # what the Planner generated, with its sampled tokens (Generated)
     lines: List[str] = field(default_factory=list)
-    canonical: bool = False         # plan_text equals the canonical rendering of its lines
+    canonical: bool = False         # the sampled tokens are exactly the canonical rendering + end token (credit.py)
     blocks: List[Block] = field(default_factory=list)
     answer_prompt: str = ""
     answer_text: str = ""
@@ -125,16 +126,15 @@ def run_planner(rollouts: List[Rollout], generate: GenerateFn, chat: ChatFn, cfg
     prompts = [chat(PR.planner_messages(r.question, cfg.max_lines, source)) for r in rollouts]
     for r, p, text in zip(rollouts, prompts, generate(prompts, cfg.max_new_planner, greedy)):
         r.plan_prompt, r.plan_text = p, text
-        set_plan(r, parse_plan(text, cfg.max_lines), text)
+        set_plan(r, parse_plan(text, cfg.max_lines))
 
 
-def set_plan(r: Rollout, lines: List[str], text: Optional[str] = None) -> None:
+def set_plan(r: Rollout, lines: List[str]) -> None:
     """Install a plan. A reply without any numbered line falls back to one Worker on the whole question."""
     if not lines:
         lines = [PR.CONTROL_SUBTASK]
         r.meta["plan_fallback"] = True
     r.lines = list(lines)
-    r.canonical = text is not None and strip_thinking(text).strip() == PR.render_plan(lines)
     r.blocks = [Block(subtask=line) for line in lines]
 
 

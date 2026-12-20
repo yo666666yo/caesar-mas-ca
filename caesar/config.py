@@ -24,7 +24,7 @@ class Config:
     max_new_answer: int = 64
     # ---- sampling during training rollouts -------------------------------------------------------------------
     temperature: float = 1.0
-    top_k: int = 20                # 0 disables the truncation; plan probabilities use the same truncation
+    top_k: int = 20                # 0 disables the truncation; swaps and the update use the same distribution
     # ---- batch -----------------------------------------------------------------------------------------------
     questions_per_update: int = 8  # P
     plans_per_question: int = 8    # G: plans the Planner writes per question, each executed once

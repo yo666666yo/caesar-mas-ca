@@ -23,8 +23,8 @@ assert len(rows) == 2, len(rows)
 for r in rows:
     assert "skipped" not in r["update_info"], r["update_info"]
 c = rows[-1]["credit"]
-print("train ok: score {:.3f}, beta {:.2f}, swap accept {:.2f}, reports {}, {:.0f} s/update, {} GB".format(
-    c["score_mean"], c["beta"], c["swap"]["accept_rate"], c["status"], rows[-1]["sec_total"], rows[-1]["max_mem_gb"]))
+print("train ok: score {:.3f}, beta {:.2f}, canonical plans {:.2f}, swap accept {:.2f}, reports {}, {:.0f} s/update, {} GB".format(
+    c["score_mean"], c["beta"], c["plan_canonical"], c["swap"]["accept_rate"], c["status"], rows[-1]["sec_total"], rows[-1]["max_mem_gb"]))
 PYEOF
 EVAL="--bench bcp --data $BCP --search bm25 --index $INDEX --judge none --limit 4"
 CUDA_VISIBLE_DEVICES=$GPU $PY -m caesar.evaluate $EVAL --planner-model "$OUT/final_model" --worker-model "$MODEL" \

@@ -21,6 +21,10 @@ same question. The Planner writes G plans per question and each is executed once
    that the Planner writes that whole group of plans under its actual sampling distribution (stop included).
    SwapChain does this with a Metropolis walk over single swaps: the observed combination is an exact draw from
    that distribution, so the walk needs no burn-in and its average is unbiased for any number of steps.
+   This needs the observed combination to consist of exactly the token sequences whose probabilities are compared.
+   A plan that was sampled in any other form than the canonical rendering + end token (extra text, another
+   tokenisation, cut at the length limit) is therefore `frozen`: it is never swapped and keeps its own tokens.
+   Swaps map canonical plans to canonical plans, so which plans are frozen does not change along the walk.
 
 The credit is attached to the RECOMBINED plan (its coefficient multiplies grad log pi of the recombined plan);
 averaging the scores back onto the original plan would be biased.
@@ -203,10 +207,12 @@ def well_formed(kinds: Sequence[str]) -> bool:
 class SwapChain:
     """The combination state of one question: assign[k][g] is the plan whose slot k is currently used by plan g."""
 
-    def __init__(self, n_lines: Sequence[int], max_lines: int, seed: int = 0):
+    def __init__(self, n_lines: Sequence[int], max_lines: int, seed: int = 0,
+                 frozen: Sequence[int] = ()):
         self.G, self.K = len(n_lines), max_lines
         self.kinds = [slot_kinds(n, max_lines) for n in n_lines]
         self.assign = [list(range(self.G)) for _ in range(self.K)]
+        self.frozen = frozenset(frozen)
         self.rng = random.Random(seed)
 
     def key(self, g: int) -> Tuple[int, ...]:
@@ -223,12 +229,15 @@ class SwapChain:
 
     def propose(self) -> Optional[Tuple[int, int, int, Content, Content]]:
         """Pick a slot and two plans uniformly (a symmetric proposal). Returns (k, g, h, new content of g, new
-        content of h), or None when the swap changes nothing or does not give two well-formed plans."""
+        content of h), or None when the swap changes nothing, touches a frozen plan or does not give two well-formed
+        plans."""
         k = self.rng.randrange(self.K)
         g = self.rng.randrange(self.G)
         h = self.rng.randrange(self.G - 1)
         if h >= g:
             h += 1
+        if g in self.frozen or h in self.frozen:
+            return None
         key_g, key_h = list(self.key(g)), list(self.key(h))
         kind_g, kind_h = self.kinds[key_g[k]][k], self.kinds[key_h[k]][k]
         if kind_g == kind_h and kind_g != REAL:
@@ -271,10 +280,12 @@ def run_chains(chains: Sequence[SwapChain], n_steps: int, logp_fn: BatchFn, y_fn
     logp_cache: List[Dict] = [dict() for _ in chains]
     y_cache: List[Dict] = [dict() for _ in chains]
     current = [ch.contents() for ch in chains]
-    start = [(c, ct) for c in range(P) for ct in current[c]]
+    blocked = 0         # executed plans whose recomputed probability is 0 (bf16 rounding at the top-k edge)
     if use_weights and n_steps > 0:
+        start = [(c, ct) for c in range(P) for g, ct in enumerate(current[c]) if g not in chains[c].frozen]
         _fill(logp_cache, logp_fn, start, LOGP_FLOOR)
-    _fill(y_cache, y_fn, start)
+        blocked = sum(logp_cache[c][ct] <= LOGP_FLOOR for c, ct in start)
+    _fill(y_cache, y_fn, [(c, ct) for c in range(P) for ct in current[c]])
     coefs: List[Dict[Content, float]] = [defaultdict(float) for _ in chains]
     valid, accepted = [0] * P, [0] * P
     visited = [{tuple(sorted(current[c]))} for c in range(P)]
@@ -320,7 +331,8 @@ def run_chains(chains: Sequence[SwapChain], n_steps: int, logp_fn: BatchFn, y_fn
     out = [{ct: v / (n_steps + 1) for ct, v in coef.items()} for coef in coefs]
     stats = {"valid_rate": sum(valid) / max(1, n_steps * P), "accept_rate": sum(accepted) / max(1, sum(valid)),
              "distinct_states": sum(len(v) for v in visited) / max(1, P),
-             "plans_scored": sum(len(c) for c in y_cache) / max(1, P)}
+             "plans_scored": sum(len(c) for c in y_cache) / max(1, P),
+             "frozen": sum(len(ch.frozen) for ch in chains), "observed_zero_prob": blocked}
     return out, stats
 
 

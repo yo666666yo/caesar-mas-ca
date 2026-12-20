@@ -5,7 +5,7 @@ CAESAR = **C**redit **A**ssignment for **E**ach **S**earch **A**gent's **R**ole�
 **现状（先读这一段）**
 
 - 没有跑过任何实验，仓库里没有任何结果数字。
-- 不依赖模型的部分（两种 credit 的计算、换报告的 Metropolis 采样、β 和分桶校准、团队编排、证据核查、数据和判分）有 CPU 单测，全部通过：`python -m unittest discover -s tests -t .`（共 61 个，含依赖 torch 的 8 个）
+- 不依赖模型的部分（两种 credit 的计算、换报告的 Metropolis 采样、β 和分桶校准、团队编排、证据核查、数据和判分）有 CPU 单测，全部通过：`python -m unittest discover -s tests -t .`（共 68 个，含依赖 torch 的 11 个）
 - 依赖 torch 的部分（`policy.py`、`train.py`、`evaluate.py`）2026-12-20 在 CPU 上用一个两层的随机小 Qwen3 跑通了整条流程：真实题目和部分真实语料、训练、中断后续跑、三种评测。其中修掉了一个会让更新步崩溃的 bug。**没有在 GPU 上、也没有用真正的 4B 权重跑过**，显存和耗时都没有实测，Tavily 和 DeepSeek 的真实请求也没有发过。所以拿到 A100 后请先跑第三节的冒烟测试，出错把报错发回来。
 
 ## 一、方法和代码的对应
@@ -35,7 +35,8 @@ CAESAR = **C**redit **A**ssignment for **E**ach **S**earch **A**gent's **R**ole�
 2. **交卷后的读数用短上下文**：题目、子任务、交上来的报告、计划后缀，不带搜索历史。这样在每种搭配下重读才便宜。
 3. **证据核查三种结果。** 报告里 `Evidence: "..."` 的引文都能在这个 Worker 看到过的检索结果里逐字找到，才交给 Aggregator。有引文对不上（编造）：报告丢弃，这个 Worker 的 credit 按贡献 −1、权重 1 计算。没有任何引文：报告丢弃，贡献记 0。被丢弃的报告交卷后读数直接取 0（它对团队成绩的影响确知为 0）。读数的回归目标始终是实际贡献，所以 −1 的罚分不会进入读数，也不会进入 Planner 的校正成绩。
 4. **Aggregator 不单独训练**，它和其他角色共享参数。
-5. **计划的概率在规范文本上算**：`1. ...\n2. ...` 加结束符，并且用采样时同样的温度和 top-k 截断（截断后写不出来的计划概率为 0，不会被换到）。Planner 的原始输出和规范文本不一致时这是近似，`log.jsonl` 里的 `plan_canonical` 记录一致的比例。
+5. **采样、重组打分和 PPO 更新用同一个分布**：去掉两个保留 token，除以温度，再做 top-k 截断（`policy.py: _sampling_logits`、`_top_k_mask`）。训练直接用采样时的原始 token，只有模型真的采样到结束符时才把它算进概率；到长度上限被截断的输出不补结束符。PPO 第二步沿用采样时的 top-k 集合。
+   Planner 采样出的 token 恰好等于规范写法（`1. ...\n2. ...` 加结束符）的计划才参与对调；写法不同或被截断的计划不参与对调，按原始 token 训练。这样接受率里的概率都是准确的。参与对调的比例记在 `log.jsonl` 的 `plan_canonical`，**如果它很低，换报告就几乎不起作用**，跑起来后请先看这个数。
 6. **「按联合概率加权」用 Metropolis 实现。** G = 8 时所有搭配枚举不完。从实际执行的搭配出发，每步随机挑一个位置和两份计划对调，按对调前后联合概率之比接受；实际搭配本身就是这个分布的一个精确样本，所以不需要 burn-in，对走过的 M+1 个状态取平均就是无偏估计。单测 `test_chain_matches_exact_joint_probability_weighting` 拿它和穷举加权对过。
 7. **credit 记在对调后的计划上**（梯度对着对调后的计划算），没有把几种搭配的成绩平均回原计划，那样有偏。
 8. **不除组内标准差**，Planner 和 Worker 的 credit 各用整批的一个标准差缩放。
@@ -49,7 +50,7 @@ CAESAR = **C**redit **A**ssignment for **E**ach **S**earch **A**gent's **R**ole�
 ```bash
 git clone https://github.com/yo666666yo/caesar-mas-ca.git && cd caesar-mas-ca
 pip install -r requirements.txt
-python -m unittest discover -s tests -t .          # 61 个单测，几秒钟，不下载东西
+python -m unittest discover -s tests -t .          # 68 个单测，几秒钟，不下载东西
 
 huggingface-cli login                              # 只有 GAIA 需要，先在它的页面上同意条款
 python scripts/download_assets.py --root /data/caesar
@@ -214,5 +215,5 @@ caesar/
   config.py       全部超参
 configs/          default.json 和消融配置
 scripts/          download_assets.py、smoke.sh、run_train.sh、run_eval.sh、prepare_browsecomp.py、collect_results.py
-tests/            CPU 单测（61 个，其中 8 个需要 torch）
+tests/            CPU 单测（68 个，其中 11 个需要 torch）
 ```

@@ -53,8 +53,8 @@ SOURCES = {"web": "the web", "corpus": "a fixed document collection"}
 
 
 def render_plan(lines: Sequence[str]) -> str:
-    """Canonical text of a plan. Plan probabilities are always taken on this rendering followed by the end token,
-    so the stop decision is part of the probability."""
+    """Canonical text of a plan. Recombined plans are written this way, followed by the end token; an executed plan
+    takes part in the swaps only when the Planner sampled exactly these tokens (credit.py)."""
     return "\n".join("{}. {}".format(i + 1, line) for i, line in enumerate(lines))
 
 

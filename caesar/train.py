@@ -155,7 +155,7 @@ def main():
         t_credit = time.time() - t1
         t2 = time.time()
         try:
-            upd = policy.update([(s.prompt, s.completion, s.advantage) for s in policy_samples],
+            upd = policy.update([(s.prompt, s.tokens, s.advantage) for s in policy_samples],
                                 [(v.context, v.target) for v in value_samples], clip_eps=cfg.clip_eps,
                                 epochs=cfg.ppo_epochs, value_coef=cfg.value_coef, max_grad_norm=cfg.max_grad_norm,
                                 max_seq_tokens=cfg.max_seq_tokens)
@@ -185,7 +185,7 @@ def main():
                 "answer": r.answer_text,
                 "workers": [{"subtask": b.subtask, "status": b.status, "contribution": b.contribution,
                              "readings": b.readings, "advantages": b.advantages,
-                             "steps": [[s.kind, s.completion] for s in b.steps]} for b in r.blocks]})
+                             "steps": [[s.kind, s.completion, s.completion.stopped] for s in b.steps]} for b in r.blocks]})
         if skipped_in_row >= 3:
             (out / "stopped.json").write_text(json.dumps({"update": u, "reason": "three non-finite updates in a row"}))
             run_dev(u + 1)

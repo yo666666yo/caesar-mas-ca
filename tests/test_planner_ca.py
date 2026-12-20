@@ -251,13 +251,32 @@ class ChainTest(unittest.TestCase):
         self.assertEqual(stats["distinct_states"], 1.0)
 
     def test_no_swaps_when_the_observed_plan_has_probability_zero(self):
-        # e.g. the Planner's raw text differs from its canonical rendering: fall back to plain group-relative credit
+        # bf16 rounding can push a sampled token just outside the top-k set: fall back to plain group-relative credit
         chain = PC.SwapChain([2, 2, 2], 2, seed=5)
         own = chain.contents()
         _, stats = PC.run_chains([chain], 200, lambda items: [float("-inf")] * len(items),
                                  lambda items: [1.0] * len(items))
         self.assertEqual(chain.contents(), own)
         self.assertEqual(stats["accept_rate"], 0.0)
+        self.assertEqual(stats["observed_zero_prob"], 3)
+
+    def test_frozen_plans_match_the_exact_weighting_over_the_others(self):
+        # plan 1 was not sampled in canonical form: it stays as it is and the other plans are still weighted exactly
+        logp = {ct: -0.3 * i for i, ct in enumerate(sorted(
+            {ct for st in PC.enumerate_states([2, 2, 2], 2) for ct in st}))}
+        y = {ct: math.sin(3.0 * i) for i, ct in enumerate(logp)}
+        chain = PC.SwapChain([2, 2, 2], 2, seed=11, frozen=[1])
+        own = chain.contents()[1]
+        states = [st for st in PC.enumerate_states([2, 2, 2], 2) if st[1] == own]
+        exact = PC.exact_coefs(states, logp.get, y.get)
+
+        def logp_fn(items):
+            self.assertNotIn(own, [ct for _, ct in items])          # a frozen plan is never scored
+            return [logp[ct] for _, ct in items]
+        coefs, stats = PC.run_chains([chain], 40000, logp_fn, lambda items: [y[ct] for _, ct in items])
+        self.assertEqual(stats["frozen"], 1)
+        for ct, v in exact.items():
+            self.assertAlmostEqual(coefs[0].get(ct, 0.0), v, delta=0.02)
 
     def test_several_questions_are_batched_and_seeded(self):
         calls = {"logp": 0, "y": 0}

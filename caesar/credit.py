@@ -5,11 +5,15 @@ probability of the reference answer; the Planner's probability of a plan) and `p
 is generated, no search is re-run and no judge model is called.
 
     groups[p]      the G plans the Planner wrote for question p, each executed once (team.Rollout)
-    assign_credit  -> PolicySample (prompt, completion, advantage) for every Planner plan and every Worker step,
+    assign_credit  -> PolicySample (prompt, token ids, advantage) for every Planner plan and every Worker step,
                       ValueSample (reading context, target) for every reading
 
-`policy` only needs chat(messages), logprob(prompts, completions, add_eos, temperature, top_k) and read(contexts),
-so this file is tested on CPU with a stand-in model.
+`policy` only needs chat(messages), read(contexts), logprob(prompts, texts) for the team score, and for the Planner's
+plans sample_logprob(prompts, token ids) and completion_ids(text), so this file is tested on CPU with a stand-in model.
+
+Every sample carries the tokens it is trained on. For a Worker step and an executed plan they are the sampled tokens,
+with the end token only if it was sampled; for a recombined plan they are its canonical rendering + end token, the
+same tokens whose probability decided whether the chain entered it.
 """
 from __future__ import annotations
 
@@ -23,12 +27,14 @@ from . import planner_ca as PC
 from . import prompts as PR
 from . import team as T
 from . import worker_ca as WC
+from .generation import sampled_tokens
 
 
 @dataclass
 class PolicySample:
     prompt: str
-    completion: str
+    completion: str      # text, for logs and tests
+    tokens: Tuple[int, ...]
     advantage: float
     role: str            # planner | worker
 
@@ -165,7 +171,7 @@ def assign_credit(groups: List[List[T.Rollout]], policy, cfg, state: CreditState
             if use_readings:
                 value_samples += [ValueSample(c, t) for c, t in zip(block_contexts[id(b)], targets)]
     worker_scale = WC.std_scale([a for b in done_blocks for a in b.advantages])
-    policy_samples = [PolicySample(s.prompt, s.completion, a / worker_scale, "worker")
+    policy_samples = [PolicySample(s.prompt, s.completion, sampled_tokens(s.completion), a / worker_scale, "worker")
                       for b in done_blocks for s, a in zip(b.steps, b.advantages)]
 
     # ---- 4. Planner credit ---------------------------------------------------------------------------------------
@@ -227,13 +233,28 @@ def assign_credit(groups: List[List[T.Rollout]], policy, cfg, state: CreditState
         return [PC.corrected_score(s, diffs_of(p, content), beta) for s, (p, content) in zip(scores, items)]
 
     def logp_fn(items: List[Tuple[int, PC.Content]]) -> List[float]:
-        prompts = [groups[p][0].plan_prompt for p, _ in items]
-        plans = [PR.render_plan(plan_lines(p, content)) for p, content in items]
-        return policy.logprob(prompts, plans, add_eos=True, temperature=cfg.temperature, top_k=cfg.top_k)
+        tokens = [plan_tokens(p, content) for p, content in items]
+        lps = policy.sample_logprob([groups[p][0].plan_prompt for p, _ in items], tokens)
+        # a plan longer than the generation limit can never be sampled whole
+        return [lp if len(t) <= cfg.max_new_planner else float("-inf") for lp, t in zip(lps, tokens)]
 
-    chains = [PC.SwapChain([len(r.blocks) for r in group], cfg.max_lines, derive_seed(cfg.seed, update, p))
+    for r in rollouts:
+        r.canonical = sampled_tokens(r.plan_text) == policy.completion_ids(PR.render_plan(r.lines))
+    token_cache: Dict[Tuple[int, PC.Content], Tuple[int, ...]] = {}
+
+    def plan_tokens(p: int, content: PC.Content) -> Tuple[int, ...]:
+        """The executed plan's own sampled tokens, or the canonical tokens of a recombined plan."""
+        if (p, content) not in token_cache:
+            token_cache[(p, content)] = policy.completion_ids(PR.render_plan(plan_lines(p, content)))
+        return token_cache[(p, content)]
+
+    chains = [PC.SwapChain([len(r.blocks) for r in group], cfg.max_lines, derive_seed(cfg.seed, update, p),
+                           frozen=[g for g, r in enumerate(group) if not r.canonical])
               for p, group in enumerate(groups)]
     own = [ch.contents() for ch in chains]
+    for p, group in enumerate(groups):
+        for ct, r in zip(own[p], group):
+            token_cache[(p, ct)] = sampled_tokens(r.plan_text)
     n_steps = cfg.n_swaps if (caesar and cfg.use_swap) else 0
     coefs, chain_stats = PC.run_chains(chains, n_steps, logp_fn, y_fn, use_weights=cfg.joint_prob_weights)
     own_y = [y_fn([(p, ct) for ct in own[p]]) for p in range(len(groups))]
@@ -241,12 +262,15 @@ def assign_credit(groups: List[List[T.Rollout]], policy, cfg, state: CreditState
     planner_scale = WC.std_scale(own_credit)
     n_planner = 0
     for p, coef in enumerate(coefs):
-        merged: Dict[str, float] = {}
+        merged: Dict[Tuple[int, ...], float] = {}
+        texts: Dict[Tuple[int, ...], str] = {}
         for content, c in coef.items():
-            text = PR.render_plan(plan_lines(p, content))
-            merged[text] = merged.get(text, 0.0) + c * len(groups[p])
-        for text, c in merged.items():
-            policy_samples.append(PolicySample(groups[p][0].plan_prompt, text, c / planner_scale, "planner"))
+            tokens = plan_tokens(p, content)
+            merged[tokens] = merged.get(tokens, 0.0) + c * len(groups[p])
+            texts[tokens] = PR.render_plan(plan_lines(p, content))
+        for tokens, c in merged.items():
+            policy_samples.append(PolicySample(groups[p][0].plan_prompt, texts[tokens], tokens, c / planner_scale,
+                                               "planner"))
             n_planner += 1
 
     # ---- 5. history for the next update (never used for the current one) ---------------------------------------
@@ -262,6 +286,8 @@ def assign_credit(groups: List[List[T.Rollout]], policy, cfg, state: CreditState
         "beta_fit": beta_fit, "beta": beta, "gae_lambda": lam, "terminal_weight": w,
         "lines_mean": sum(len(r.blocks) for r in rollouts) / max(1, len(rollouts)),
         "plan_canonical": sum(r.canonical for r in rollouts) / max(1, len(rollouts)),
+        "plans_cut": sum(not r.plan_text.stopped for r in rollouts),
+        "worker_steps_cut": sum(not s.completion.stopped for b in done_blocks for s in b.steps),
         "status": {s: statuses.count(s) for s in (E.VERIFIED, E.FABRICATED, E.UNSUPPORTED, E.EMPTY)},
         "contribution_mean": mean_contribution,
         "reading_vs_contribution": pearson([b.readings[-1] for b in done_blocks if b.visible],
