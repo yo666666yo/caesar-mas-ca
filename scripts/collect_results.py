@@ -24,8 +24,9 @@ def pct(x):
 def main():
     root = sys.argv[1] if len(sys.argv) > 1 else "results"
     systems = [("qwen3", "Qwen3-4B / Qwen3-4B"), ("wideseek", "WideSeek-R1-4b / Qwen3-4B"), ("ours", "CAESAR / CAESAR")]
-    roles = [("ours_planner", "CAESAR / Qwen3-4B"), ("ours_worker", "Qwen3-4B / CAESAR")]     # printed once they exist
-    systems += [s for s in roles if any(load(root, "{}_{}_decompose".format(b, s[0])) for b in ("gaia", "browsecomp"))]
+    more = [("ours_planner", "CAESAR / Qwen3-4B"), ("ours_worker", "WideSeek-R1-4b / CAESAR"),
+            ("wideseek_think", "WideSeek think / Qwen3-4B")]                                 # printed once they exist
+    systems += [s for s in more if any(load(root, "{}_{}_decompose".format(b, s[0])) for b in ("gaia", "browsecomp"))]
     print("{:26s} | {:>6s} {:>6s} {:>6s} {:>6s} {:>6s} {:>6s} | {:>6s} {:>6s} {:>6s}".format(
         "Planner / Workers", "G-L1", "G-L2", "G-L3", "G-all", "G-ctl", "G-gain", "BC", "BC-ctl", "BCgain"))
     for key, name in systems:

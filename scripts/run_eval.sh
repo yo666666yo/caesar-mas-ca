@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # The main table, on GAIA and on the fixed 300 BrowseComp questions, each in decompose and in control mode:
-#   qwen3         Planner $MODEL     Workers $MODEL
-#   wideseek      Planner $WIDESEEK  Workers $MODEL
-#   ours          Planner $OURS      Workers $OURS
-# The Aggregator is always played by the model of the Workers. Two more systems separate the roles (Table "roles"):
-#   ours_planner  Planner $OURS      Workers $MODEL
-#   ours_worker   Planner $MODEL     Workers $OURS
+#   qwen3           Planner $MODEL          Workers $MODEL
+#   wideseek        Planner $WIDESEEK       Workers $MODEL          the team our training starts from
+#   ours            Planner $OURS/planner   Workers $OURS/worker    the same team after our training
+# The Aggregator is always played by the model of the Workers. Two more teams replace one role at a time (role table):
+#   ours_planner    Planner $OURS/planner   Workers $MODEL
+#   ours_worker     Planner $WIDESEEK       Workers $OURS/worker
+# Every Planner writes the plan directly, as in our training. One more team, for the appendix, lets WideSeek-R1-4b think:
+#   wideseek_think  as wideseek, thinking on, up to 1024 tokens for thinking and plan
 #   MODEL=<Qwen3-4B-Instruct-2507> WIDESEEK=<WideSeek-R1-4b> OURS=<runs/caesar_s1/final_model> \
 #   GAIA=<metadata.parquet> BC_CSV=<browse_comp_test_set.csv> BCP=<browsecomp-plus dir> CACHE=<shared cache dir> \
 #   bash scripts/run_eval.sh <gpu>
 # Keys: TAVILY_API_KEY and DEEPSEEK_API_KEY in the environment (or *_KEY_FILE, see scripts/env.sh).
-# Optional: SYSTEMS (default "qwen3 wideseek ours"; add "ours_planner ours_worker" for the role table),
-#           BENCHES (default "gaia browsecomp"), MODES (default "decompose control"), EXTRA (more arguments).
+# Optional: SYSTEMS (default "qwen3 wideseek ours"), BENCHES (default "gaia browsecomp"),
+#           MODES (default "decompose control"), EXTRA (more arguments).
 set -u
 . "$(dirname "$0")/env.sh"
 need MODEL CACHE TAVILY_API_KEY DEEPSEEK_API_KEY
@@ -20,10 +22,14 @@ SYSTEMS=${SYSTEMS:-"qwen3 wideseek ours"}
 BENCHES=${BENCHES:-"gaia browsecomp"}
 MODES=${MODES:-"decompose control"}
 EXTRA=${EXTRA:-}
-# WideSeek-R1-4b is a thinking checkpoint (base Qwen/Qwen3-4B): let it think, then read the plan after </think>.
-WIDESEEK_FLAGS=${WIDESEEK_FLAGS:-"--planner-thinking --planner-max-new 1024"}
 mkdir -p "$RESULTS" "$CACHE"
 cd "$ROOT" || exit 1
+trained() {                                             # a finished run has one directory per role
+  need OURS
+  for role in planner worker; do
+    [ -e "$OURS/$role/config.json" ] || { echo "$OURS/$role is not a model; OURS must be <run>/final_model" >&2; exit 1; }
+  done
+}
 for bench in $BENCHES; do
   case $bench in
     gaia)       need GAIA; data="--bench gaia --data $GAIA" ;;
@@ -31,12 +37,14 @@ for bench in $BENCHES; do
     *) echo "unknown bench $bench" >&2; exit 1 ;;
   esac
   for system in $SYSTEMS; do
+    flags=""
     case $system in
-      qwen3)        planner=$MODEL; worker=$MODEL; flags="" ;;
-      wideseek)     need WIDESEEK; planner=$WIDESEEK; worker=$MODEL; flags=$WIDESEEK_FLAGS ;;
-      ours)         need OURS; planner=$OURS; worker=$OURS; flags="" ;;
-      ours_planner) need OURS; planner=$OURS; worker=$MODEL; flags="" ;;
-      ours_worker)  need OURS; planner=$MODEL; worker=$OURS; flags="" ;;
+      qwen3)          planner=$MODEL; worker=$MODEL ;;
+      wideseek)       need WIDESEEK; planner=$WIDESEEK; worker=$MODEL ;;
+      ours)           trained; planner=$OURS/planner; worker=$OURS/worker ;;
+      ours_planner)   trained; planner=$OURS/planner; worker=$MODEL ;;
+      ours_worker)    trained; need WIDESEEK; planner=$WIDESEEK; worker=$OURS/worker ;;
+      wideseek_think) need WIDESEEK; planner=$WIDESEEK; worker=$MODEL; flags="--planner-thinking --planner-max-new 1024" ;;
       *) echo "unknown system $system" >&2; exit 1 ;;
     esac
     for mode in $MODES; do

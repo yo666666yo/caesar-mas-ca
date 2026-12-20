@@ -18,6 +18,7 @@ from caesar import evidence as E
 from caesar import planner_ca as PC
 from caesar import prompts as PR
 from caesar import team as T
+from caesar import train as TR
 from caesar.config import Config
 from caesar.generation import Generated, cut_at_stop, sampled_tokens
 from caesar.tools import StaticTools
@@ -284,6 +285,40 @@ class CreditTest(unittest.TestCase):
         self.assertEqual(workers[1].tokens, toks(str(long_step.completion), stop=False))
         self.assertTrue(all(s.tokens[-1] == END for s in workers[2:]))
 
+    def test_separate_planner_model(self):
+        class Planner(FakeModel):                # another tokenizer, and it must never be asked for a reading or a team score
+            @staticmethod
+            def completion_ids(text):
+                return tuple(1000 + ord(ch) for ch in text) + (END,)
+
+            def generate(self, prompts, max_new, greedy=False):
+                return [Generated(str(g), self.completion_ids(str(g)), True) for g in super().generate(prompts, max_new, greedy)]
+
+            def logprob(self, prompts, completions):
+                raise AssertionError("the team score belongs to the aggregator's model")
+
+            def read(self, contexts):
+                raise AssertionError("the readings belong to the workers' model")
+
+            def chat(self, messages):
+                return "P:" + super().chat(messages)
+
+        class Worker(FakeModel):
+            def sample_logprob(self, prompts, token_ids):
+                raise AssertionError("plans are scored by the planner's model")
+
+        planner, worker, cfg = Planner(), Worker(), make_cfg(n_swaps=200)
+        group = [T.Rollout("q1", QUESTION, "3") for _ in range(3)]
+        T.run_team(group, planner.generate, planner.chat, StaticTools(DOCS), cfg, source="corpus",
+                   worker_generate=worker.generate, worker_chat=worker.chat)
+        ps, vs, info = CR.assign_credit([group], worker, cfg, CR.CreditState(cfg), update=5, source="corpus", planner=planner)
+        self.assertEqual(info["plan_canonical"], 1.0)
+        self.assertGreater(info["swap"]["accept_rate"], 0.5)
+        for s in ps:
+            self.assertEqual(s.prompt.startswith("P:"), s.role == "planner")
+            self.assertEqual(s.tokens[0] >= 1000, s.role == "planner")        # tokens of the model that is trained on them
+        self.assertTrue(vs and not any(v.context.startswith("P:") for v in vs))
+
     def test_a_plan_longer_than_the_limit_is_never_entered(self):
         model, cfg = FakeModel(["1. Nolan born in which year\n2. Oscars", "1. Nolan\n2. Villeneuve born when"]), None
         cfg = make_cfg(n_swaps=200, plans_per_question=2, max_new_planner=39)
@@ -310,6 +345,28 @@ class CreditTest(unittest.TestCase):
         _, _, (a, b, c), _, ps, vs, info = self.run_credit(worker_credit="report")
         self.assertEqual(len(set(a.blocks[0].advantages)), 1)          # one number per report
         self.assertEqual(len(vs), 18)                                   # readings still feed the Planner credit
+
+
+class UpdateRoutingTest(unittest.TestCase):
+    def test_each_model_is_updated_on_the_samples_of_its_own_roles(self):
+        class Model:
+            def __init__(self, fails=False):
+                self.fails = fails
+
+            def update(self, samples, values, **kw):
+                self.got = ([s[2] for s in samples], [v[1] for v in values], kw["epochs"])
+                if self.fails:
+                    raise FloatingPointError("non-finite loss")
+                return {"policy_steps": len(samples)}
+        ps = [CR.PolicySample("p", "t", (1,), a, role) for a, role in ((1.0, "planner"), (2.0, "worker"), (3.0, "worker"))]
+        vs, cfg = [CR.ValueSample("c", 0.5)], make_cfg()
+        planner, worker, shared = Model(), Model(fails=True), Model()
+        out = TR.update_models({"planner": planner, "worker": worker}, ps, vs, cfg)
+        self.assertEqual((planner.got, worker.got), (([1.0], [], 2), ([2.0, 3.0], [0.5], 2)))
+        self.assertEqual(out["planner"], {"policy_steps": 1})          # the other model keeps its update
+        self.assertIn("non-finite", out["worker"]["failed"])
+        TR.update_models({"shared": shared}, ps, vs, cfg)
+        self.assertEqual(shared.got, ([1.0, 2.0, 3.0], [0.5], 2))
 
 
 class InferenceTest(unittest.TestCase):

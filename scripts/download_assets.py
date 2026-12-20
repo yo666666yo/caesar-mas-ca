@@ -1,11 +1,11 @@
 """Download everything the experiments need from public sources and build the BM25 index.
 
     python scripts/download_assets.py --root /data/caesar                 # everything
-    python scripts/download_assets.py --root /data/caesar --only base bcp corpus index     # enough for training
+    python scripts/download_assets.py --root /data/caesar --only base wideseek bcp corpus index     # enough for training
 
 Parts (sizes are download sizes)
-    base        Qwen/Qwen3-4B-Instruct-2507                8.1 GB   -> <root>/models/Qwen3-4B-Instruct-2507
-    wideseek    RLinf/WideSeek-R1-4b                       8.1 GB   -> <root>/models/WideSeek-R1-4b
+    base        Qwen/Qwen3-4B-Instruct-2507 (workers)      8.1 GB   -> <root>/models/Qwen3-4B-Instruct-2507
+    wideseek    RLinf/WideSeek-R1-4b (planner)             8.1 GB   -> <root>/models/WideSeek-R1-4b
     bcp         Tevatron/browsecomp-plus (questions only)  small    -> <root>/browsecomp-plus/echo_bcp_{train,test}.parquet
     corpus      Tevatron/browsecomp-plus-corpus            1.8 GB   -> <root>/browsecomp-plus/corpus/
     index       built locally from the corpus              ~4 GB    -> <root>/bm25_index

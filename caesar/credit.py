@@ -1,15 +1,16 @@
 """From executed rollouts to training samples: the glue between the team, the model and the two credit modules.
 
 Everything a credit needs beyond the rollouts themselves is a forward pass: `policy.logprob` (the Aggregator's
-probability of the reference answer; the Planner's probability of a plan) and `policy.read` (the reading). Nothing
-is generated, no search is re-run and no judge model is called.
+probability of the reference answer), `policy.read` (the reading of a Worker) and `planner.sample_logprob` (the Planner's
+probability of a plan). Nothing is generated, no search is re-run and no judge model is called.
 
     groups[p]      the G plans the Planner wrote for question p, each executed once (team.Rollout)
     assign_credit  -> PolicySample (prompt, token ids, advantage) for every Planner plan and every Worker step,
                       ValueSample (reading context, target) for every reading
 
-`policy` only needs chat(messages), read(contexts), logprob(prompts, texts) for the team score, and for the Planner's
-plans sample_logprob(prompts, token ids) and completion_ids(text), so this file is tested on CPU with a stand-in model.
+Two models: `policy` plays the Workers and the Aggregator and carries the readings; `planner` writes the plans. They may be
+the same object. `policy` only needs chat(messages), read(contexts) and logprob(prompts, texts); `planner` only needs
+sample_logprob(prompts, token ids) and completion_ids(text), so this file is tested on CPU with stand-in models.
 
 Every sample carries the tokens it is trained on. For a Worker step and an executed plan they are the sampled tokens,
 with the end token only if it was sampled; for a recombined plan they are its canonical rendering + end token, the
@@ -105,7 +106,9 @@ def handoff_value(block: T.Block) -> float:
 
 
 def assign_credit(groups: List[List[T.Rollout]], policy, cfg, state: CreditState, update: int,
-                  source: str = "web") -> Tuple[List[PolicySample], List[ValueSample], Dict]:
+                  source: str = "web", planner=None) -> Tuple[List[PolicySample], List[ValueSample], Dict]:
+    """policy: the model of the Workers and the Aggregator; planner: the model of the Planner (default: the same)."""
+    planner = planner or policy
     chat = policy.chat
     scorer = Scorer(policy)
     rollouts = [r for group in groups for r in group]
@@ -234,18 +237,18 @@ def assign_credit(groups: List[List[T.Rollout]], policy, cfg, state: CreditState
 
     def logp_fn(items: List[Tuple[int, PC.Content]]) -> List[float]:
         tokens = [plan_tokens(p, content) for p, content in items]
-        lps = policy.sample_logprob([groups[p][0].plan_prompt for p, _ in items], tokens)
+        lps = planner.sample_logprob([groups[p][0].plan_prompt for p, _ in items], tokens)
         # a plan longer than the generation limit can never be sampled whole
         return [lp if len(t) <= cfg.max_new_planner else float("-inf") for lp, t in zip(lps, tokens)]
 
     for r in rollouts:
-        r.canonical = sampled_tokens(r.plan_text) == policy.completion_ids(PR.render_plan(r.lines))
+        r.canonical = sampled_tokens(r.plan_text) == planner.completion_ids(PR.render_plan(r.lines))
     token_cache: Dict[Tuple[int, PC.Content], Tuple[int, ...]] = {}
 
     def plan_tokens(p: int, content: PC.Content) -> Tuple[int, ...]:
         """The executed plan's own sampled tokens, or the canonical tokens of a recombined plan."""
         if (p, content) not in token_cache:
-            token_cache[(p, content)] = policy.completion_ids(PR.render_plan(plan_lines(p, content)))
+            token_cache[(p, content)] = planner.completion_ids(PR.render_plan(plan_lines(p, content)))
         return token_cache[(p, content)]
 
     chains = [PC.SwapChain([len(r.blocks) for r in group], cfg.max_lines, derive_seed(cfg.seed, update, p),

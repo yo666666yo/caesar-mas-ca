@@ -1,8 +1,12 @@
-"""Evaluate a team on GAIA or BrowseComp. Only the Planner changes between the systems that are compared:
+"""Evaluate a team on GAIA or BrowseComp. A team is two models:
 
-    --planner-model   the model that writes the plan (Qwen3-4B, WideSeek-R1-4b, or a CAESAR checkpoint)
-    --worker-model    the model that plays the Workers and the Aggregator, the same for every row of the table
-                      (default: the planner model)
+    --planner-model   the model that writes the plan
+    --worker-model    the model that plays the Workers and the Aggregator (default: the planner model)
+
+The teams of the main table (scripts/run_eval.sh runs all of them):
+    Qwen3-4B    planner Qwen3-4B              workers Qwen3-4B
+    WideSeek    planner WideSeek-R1-4b        workers Qwen3-4B            where our training starts
+    CAESAR      planner final_model/planner   workers final_model/worker  the same team after our training
 
     # GAIA validation, questions without attachments, live web search (Tavily), DeepSeek judge
     python -m caesar.evaluate --bench gaia --data <gaia metadata.parquet> \
