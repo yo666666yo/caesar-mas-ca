@@ -6,12 +6,12 @@
 - **Worker** 从 Qwen3-4B-Instruct-2507 出发，用我们的 Worker credit 训练。
 - **Aggregator** 是一份冻结的 Qwen3-4B-Instruct-2507，不训练。所有对比的团队都用同一份，团队成绩也由它算。
 
-这个仓库只放主实验：两种 credit 的训练，以及 GAIA / BrowseComp 上三组团队的对比评测。**跑实验只需要看第一节。**
+这个仓库只放主实验：两种 credit 的训练，以及 GAIA / BrowseComp 上三组团队的对比评测。**跑实验只需要看第一节。只跑两个 baseline 的话看 [BASELINES.md](BASELINES.md)，那份说明可以直接发给别的 agent。**
 
 **现状**
 
 - 没有跑过任何实验，仓库里没有任何结果数字。
-- 单测共 96 个，含依赖 torch 的 21 个，全部通过。
+- 单测共 102 个，含依赖 torch 的 22 个，全部通过。
 - 完整流程（训练、断点续跑、评测、冒烟脚本）只在 CPU 上用随机初始化的小模型跑通过。**没有在 GPU 上、也没有用真正的 4B 权重跑过**，显存和耗时都没有实测，Tavily 和 DeepSeek 的真实请求也没有发过。所以下面的脚本会先跑单测和冒烟测试，出错请把报错发回来。
 - **之前拉过代码的请先 `git pull`**。2026-12-21 起包名是 `rolemas`，团队从最多 2 轮放开到 20 轮，Worker 从最多 5 步放开到 20 步，两种 credit 的算法也跟着改过。用更早的 commit 训练出来的结果和现在的论文对不上，也不能从它的存档续跑。以前下载的权重、数据和 BM25 索引都还能用，只多一个 61 GB 的模型（见第 2 步）。
 
@@ -57,7 +57,7 @@ nohup bash scripts/run_main.sh 0 > main.log 2>&1 &         # 0 是卡号；有�
 - **跳过第 2 件事**（比如卡小于 80 GB，放不下 30B），或者看过结果仍然要训练 4B：`PLANNER_CHECK=0 bash scripts/run_main.sh 0`。
 - **第二张卡**：写成 `run_main.sh 0 1` 时，30B Planner 单独放在 1 号卡上。只有一张卡时，Worker 干活期间它待在内存里，写计划时才搬上卡。
 - **换种子**：`SEED=2 bash scripts/run_main.sh 0`。
-- **提前评测**：两个不用训练的团队可以在另一张卡上先评测，`SYSTEMS="qwen3 wideseek" MODES=decompose bash scripts/run_eval.sh 1`，结果放在同一个目录，主脚本会跳过它们。
+- **先跑两个 baseline**：它们不用训练，可以现在就跑，`bash scripts/run_baselines.sh 1`，说明见 [BASELINES.md](BASELINES.md)。结果放在同一个目录，主脚本会跳过它们。
 
 **5. 请先看训练的第一步**。`runs/rolemas_s1.out` 在第一次更新后会打印类似下面的几行，请发回来：
 
@@ -141,7 +141,7 @@ nohup bash scripts/run_main.sh 0 > main.log 2>&1 &         # 0 是卡号；有�
 ### 冒烟测试
 
 ```bash
-python -m unittest discover -s tests -t .          # 96 个单测，十几秒，不下载东西
+python -m unittest discover -s tests -t .          # 102 个单测，十几秒，不下载东西
 bash scripts/smoke.sh 0
 ```
 
@@ -317,7 +317,7 @@ rolemas/
   tools.py        Tavily 搜索 / 本地 BM25      data.py  数据集      judge.py  判分
   config.py       全部超参          runtime.py、policy_batches.py、stats.py  小工具
 configs/          default.json 和消融配置
-scripts/          run_main.sh（主实验一条命令）、download_assets.py、smoke.sh、planner_check.sh、run_train.sh、
+scripts/          run_main.sh（主实验一条命令）、run_baselines.sh（只跑两个 baseline）、download_assets.py、smoke.sh、planner_check.sh、run_train.sh、
                   run_eval.sh、compare_planners.py、collect_results.py、prepare_browsecomp.py
-tests/            CPU 单测（96 个，其中 21 个需要 torch）
+tests/            CPU 单测（102 个，其中 22 个需要 torch）
 ```

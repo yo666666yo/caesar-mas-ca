@@ -31,6 +31,9 @@ class Reply(str):
     def n_tokens(self) -> int:
         return self.end - self.start
 
+    def __getnewargs__(self):           # so that it can be pickled (evaluate.py saves finished batches)
+        return str(self), self.start, self.end, self.stopped
+
 
 @dataclass
 class Conversation:

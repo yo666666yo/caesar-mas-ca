@@ -45,7 +45,7 @@ def load_rows(kind: str, path: str, split: str = "train") -> List[Dict]:
     raise ValueError(kind)
 
 
-def build_tools(search: str, index: str = "", cache: str = ""):
+def build_tools(search: str, index: str = "", cache: str = "", max_requests: int = 0):
     """(tools, source) where source selects the wording of the prompts: a fixed corpus or the web."""
     if search == "bm25":
         if not index:
@@ -54,5 +54,5 @@ def build_tools(search: str, index: str = "", cache: str = ""):
     if search == "tavily":
         if not cache:
             raise ValueError("--cache is required with --search tavily")
-        return TL.TavilyTools(cache), "web"
+        return TL.TavilyTools(cache, max_requests=max_requests), "web"
     raise ValueError(search)

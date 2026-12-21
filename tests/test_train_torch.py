@@ -252,6 +252,43 @@ class TrainTest(unittest.TestCase):
             self.assertEqual(sorted(r["greedy_accuracy_after_round"], key=int), ["1", "2", "4", "8", "20"])
             self.assertEqual(set(r["greedy_accuracy_after_round"].values()), {r["greedy_accuracy"]})
 
+    def test_an_evaluation_goes_on_after_the_last_finished_batch(self):
+        from rolemas import evaluate
+        from rolemas.tools import ServiceError
+
+        def evaluation(out, *more):
+            self.run_main(evaluate, "--bench", "jsonl", "--data", str(self.d / "train.jsonl"), "--search", "bm25", "--index",
+                          str(self.d / "index"), "--judge", "none", "--device", "cpu", "--batch", "1", "--out", str(self.d / out),
+                          "--planner-model", str(self.d / "wideseek"), "--worker-model", str(self.d / "base"),
+                          "--aggregator-model", str(self.d / "base"), *more)
+        evaluation("at_once")
+        real, calls = evaluate.T.run_team, []
+
+        def dies(*a, **k):
+            calls.append(1)
+            if len(calls) == 2:
+                raise ServiceError("no credits")
+            return real(*a, **k)
+        with patch.object(evaluate.T, "run_team", dies):
+            with self.assertRaises(ServiceError):
+                evaluation("in_parts")
+            self.assertEqual([p.name for p in (self.d / "in_parts" / "parts").glob("*.pkl")], ["greedy_00000.pkl"])
+            with self.assertRaises(SystemExit):                 # a batch of another experiment is not mixed in
+                evaluation("in_parts", "--set", "rounds=2")
+            calls.clear()
+            calls.append(1)
+            calls.append(1)
+            evaluation("in_parts", "--set", "gen_tokens=5000")
+        questions = len((self.d / "train.jsonl").read_text().splitlines())
+        self.assertEqual(len(calls) - 2, questions - 1)         # the first batch is not run again
+        self.assertFalse((self.d / "in_parts" / "parts").exists())
+        a, b = (json.loads((self.d / name / "result.json").read_text()) for name in ("at_once", "in_parts"))
+        for r in (a, b):
+            r.pop("config")
+            r["greedy_cost"].pop("seconds")
+            r.pop("tool_stats")
+        self.assertEqual(a, b)
+
     def test_the_whole_loop_with_real_generation(self):
         # nothing is scripted; the tiny models are only pushed towards tool calls, equally when they write and when they train
         from rolemas import credit

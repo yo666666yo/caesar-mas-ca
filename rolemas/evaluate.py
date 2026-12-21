@@ -39,6 +39,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pickle
+import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -48,6 +51,7 @@ from . import judge as J
 from . import team as T
 from .config import load_config
 from .runtime import build_tools, derive_seed, mean, spread
+from .tools import ServiceError
 
 
 def load_bench(args):
@@ -86,10 +90,13 @@ def prune(rollouts, t, worker, cfg, source, threshold):
             b.pruned = k != best and b.readings[0] < threshold
 
 
-def run(rows, n_per_question, greedy, team, tools, cfg, source, args, seed):
+def run(rows, n_per_question, greedy, team, tools, cfg, source, args, seed, parts):
+    """The trajectories of all questions, args.batch at a time. Every finished batch is saved in the directory `parts`, so that an
+    evaluation that is started again goes on from there."""
     import torch
 
     torch.manual_seed(seed)
+    roles = (team.planner, team.worker, team.aggregator)
 
     def on_plan(rollouts, t):
         if args.mode == "control":
@@ -101,10 +108,39 @@ def run(rows, n_per_question, greedy, team, tools, cfg, source, args, seed):
     starts = [T.Rollout(r["qid"], r["question"], r["answer"]) for r in rows for _ in range(n_per_question)]
     rollouts = []
     for s in range(0, len(starts), args.batch):
-        families = T.run_team(starts[s:s + args.batch], team, tools, cfg, source, greedy, on_plan=on_plan)
-        rollouts += [r for family in families for r in family]
-        print("[eval] {} / {} rollouts".format(len(rollouts), len(starts)), flush=True)
+        part, t0, before = parts / "{}_{:05d}.pkl".format("greedy" if greedy else "sampled", s), time.time(), requests(tools)
+        if part.exists():
+            print("[eval] the next batch was finished before", flush=True)
+            done, tokens = pickle.loads(part.read_bytes())
+            for role, n in zip(roles, tokens):
+                role.tokens += n
+        else:
+            tokens = [role.tokens for role in roles]
+            families = T.run_team(starts[s:s + args.batch], team, tools, cfg, source, greedy, on_plan=on_plan)
+            done = [r for family in families for r in family]
+            tokens = [role.tokens - n for role, n in zip(roles, tokens)]
+            part.with_suffix(".tmp").write_bytes(pickle.dumps((done, tokens)))
+            part.with_suffix(".tmp").replace(part)
+        rollouts += done
+        calls = [sum(b.tool_calls for b in r.blocks) for r in done]
+        print("[eval] {} / {} questions done | {} | this batch: {:.1f} rounds and {:.0f} tool calls per question, {} new web requests, "
+              "{:.0f} min".format(len(rollouts), len(starts), time.strftime("%F %T"), mean(len(r.rounds) for r in done),
+                                  mean(calls), requests(tools) - before, (time.time() - t0) / 60), flush=True)
     return rollouts
+
+
+def requests(tools) -> int:
+    return sum(n for name, n in getattr(tools, "stats", {}).items() if name.endswith("_requests"))
+
+
+def same_settings(parts: Path, settings) -> None:
+    """The saved batches in `parts` must come from the same command."""
+    parts.mkdir(parents=True, exist_ok=True)
+    f = parts / "settings.json"
+    text = json.dumps(settings, sort_keys=True, indent=1)
+    if f.exists() and f.read_text() != text:
+        sys.exit("{} holds batches that were made with other settings. Delete this directory or choose another --out.".format(parts))
+    f.write_text(text)
 
 
 def grade(rollouts, texts, match, judge):
@@ -147,6 +183,7 @@ def main():
     ap.add_argument("--mode", default="decompose", choices=["decompose", "control"])
     ap.add_argument("--search", default="tavily", choices=["tavily", "bm25"])
     ap.add_argument("--cache", default="", help="web search cache; share it between all systems that are compared")
+    ap.add_argument("--max-requests", type=int, default=0, help="stop when the cache holds this many web requests (0: no limit)")
     ap.add_argument("--index", default="")
     ap.add_argument("--judge", default="deepseek", choices=["deepseek", "none"])
     ap.add_argument("--judge-url", default=J.DEEPSEEK_URL)
@@ -183,10 +220,15 @@ def main():
     rows = load_bench(args)
     if args.limit:
         rows = rows[:args.limit]
-    tools, source = build_tools(args.search, args.index, args.cache)
+    tools, source = build_tools(args.search, args.index, args.cache, args.max_requests)
     judge = None
     if args.judge == "deepseek":
         judge = J.LLMJudge(args.judge_url, args.judge_model, args.judge_key_env)
+        judge.check()
+    parts = out / "parts"
+    same_settings(parts, dict({k: getattr(args, k) for k in ("planner_model", "worker_model", "aggregator_model", "planner_thinking",
+                                                             "planner_max_new", "mode", "search", "batch", "seed")},
+                              config=dict(cfg.to_dict(), gen_tokens=0), questions=[r["qid"] for r in rows]))
 
     loaded = {}
 
@@ -214,7 +256,7 @@ def main():
             continue
         t0 = time.time()
         team = make_team()
-        rollouts = run(rows, n, mode == "greedy", team, tools, cfg, source, args, derive_seed("eval", args.seed, mode))
+        rollouts = run(rows, n, mode == "greedy", team, tools, cfg, source, args, derive_seed("eval", args.seed, mode), parts)
         preds = [T.extract_answer(r.answer_text) for r in rollouts]
         rule, llm, unparsed = grade(rollouts, [r.answer_text for r in rollouts], match, judge)
         main_score = llm if llm is not None else rule
@@ -275,8 +317,13 @@ def main():
         result["judge_stats"] = judge.stats
     (out / "per_question.json").write_text(json.dumps(per_q, ensure_ascii=False, indent=1))
     (out / "result.json").write_text(json.dumps(result, indent=1))
+    shutil.rmtree(parts)
     print(json.dumps({k: v for k, v in result.items() if k != "config"}, indent=1))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ServiceError as exc:
+        print("STOPPED: {}. What is finished is kept; the same command goes on from there.".format(exc), file=sys.stderr)
+        sys.exit(75)

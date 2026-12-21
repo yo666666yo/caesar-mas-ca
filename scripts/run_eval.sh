@@ -15,6 +15,7 @@
 # Keys: TAVILY_API_KEY and DEEPSEEK_API_KEY in the environment (or *_KEY_FILE, see scripts/env.sh).
 # Optional: SYSTEMS (default "qwen3 wideseek ours"), BENCHES (default "gaia browsecomp"),
 #           MODES (default "decompose control"), EXTRA (more arguments, e.g. "--config configs/ablations/single_round.json").
+# Start it again after an interruption: finished evaluations are skipped, unfinished ones go on after their last finished batch.
 set -u
 . "$(dirname "$0")/env.sh"
 need MODEL CACHE TAVILY_API_KEY DEEPSEEK_API_KEY
@@ -55,7 +56,10 @@ for bench in $BENCHES; do
       echo "[$(date -u +%FT%TZ)] $bench $system $mode"
       CUDA_VISIBLE_DEVICES=$GPU $PY -m rolemas.evaluate $data --planner-model "$planner" --worker-model "$worker" \
         --aggregator-model "$MODEL" --mode "$mode" --search tavily --cache "$CACHE" --judge deepseek --out "$out" --device "$DEVICE" $flags $EXTRA \
-        > "$out.out" 2>&1 || echo "FAILED: see $out.out" >&2
+        >> "$out.out" 2>&1
+      status=$?
+      [ $status = 0 ] || { echo "FAILED: $out.out ends with"; tail -n 3 "$out.out"; } >&2
+      [ $status != 75 ] || exit 75                      # a web service refuses or the limit of requests is reached
     done
   done
 done

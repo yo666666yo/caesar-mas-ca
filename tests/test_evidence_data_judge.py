@@ -156,6 +156,97 @@ class ConfigTest(unittest.TestCase):
             self.assertNotEqual(load_config(os.path.join(folder, name)).to_dict(), Config().to_dict(), name)
 
 
+class WebServiceTest(unittest.TestCase):
+    """What happens when Tavily or DeepSeek does not answer (no request leaves the machine)."""
+
+    def setUp(self):
+        from unittest.mock import patch
+
+        from rolemas import tools
+        self.tools, self.tmp, self.sent, self.waited = tools, tempfile.TemporaryDirectory(), [], []
+        self.addCleanup(self.tmp.cleanup)
+        self.replies = {}
+        for target, new in ((tools, self.post), (tools.time, self.waited.append)):
+            p = patch.object(target, "_post" if target is tools else "sleep", new)
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.dict(os.environ, {"TAVILY_API_KEY": "x", "ROLEMAS_TEST_KEY": "x"})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def post(self, url, body, key, timeout):
+        """Answers a search with one page about the query, unless self.replies holds error codes for it."""
+        import urllib.error
+        q = body.get("query") or body["urls"][0]
+        self.sent.append(q)
+        if self.replies.get(q):
+            code = self.replies[q].pop(0)
+            raise urllib.error.HTTPError(url, code, "", {"Retry-After": "7"} if code == 429 else {}, None)
+        return {"results": [{"url": "http://" + q, "title": q, "content": q, "raw_content": "page " + q}]}
+
+    def web(self, **kw):
+        return self.tools.TavilyTools(self.tmp.name, **kw)
+
+    def test_every_request_is_sent_once(self):
+        web = self.web()
+        got = web.search(["a", "b", "a"], 3)
+        self.assertEqual([hits[0]["title"] for hits in got], ["a", "b", "a"])
+        self.assertEqual(web.open(["http://a", "nonsense", "http://a"], 5), ["page http://a", None, "page http://a"])
+        self.assertEqual(self.web().search(["b"], 3), got[1:2])
+        self.assertEqual(sorted(self.sent), ["a", "b", "http://a"])
+
+    def test_a_busy_service_is_asked_again(self):
+        self.replies = {"a": [429, 500], "b": [400]}
+        web = self.web()
+        self.assertEqual([len(hits) for hits in web.search(["a", "b"], 3)], [1, 0])     # b is not accepted, and not asked again
+        self.assertEqual((self.sent.count("a"), self.sent.count("b"), sorted(self.waited)), (3, 1, [2.0, 7.0]))
+        self.assertEqual(web.stats["failures"], 1)
+
+    def test_no_credits_stop_the_program(self):
+        for code in (401, 432, 433):
+            self.replies = {"a": [code]}
+            with self.assertRaises(self.tools.ServiceError):
+                self.web().search(["a"], 3)
+        self.replies = {str(i): [500] * 6 for i in range(30)}
+        with self.assertRaises(self.tools.ServiceError):
+            self.web(workers=1).search([str(i) for i in range(30)], 3)
+        self.assertLess(len(set(self.sent)), 23)
+
+    def test_the_limit_counts_all_programs_that_share_the_cache(self):
+        self.web().search(["a", "b"], 3)
+        web = self.web(max_requests=3, workers=1)
+        web.search(["a", "b", "c"], 3)
+        self.assertEqual(len(web.search(["c"], 3)[0]), 1)               # what is there can still be read
+        with self.assertRaises(self.tools.ServiceError):
+            web.search(["d"], 3)
+
+    def test_the_judge(self):
+        import io
+        import urllib.error
+        from unittest.mock import patch
+
+        judge, asked = J.LLMJudge(key_env="ROLEMAS_TEST_KEY", workers=1), []
+
+        def answer(*codes):
+            codes = list(codes)
+
+            def urlopen(req, timeout):
+                asked.append(json.loads(req.data)["messages"][0]["content"])
+                if codes:
+                    raise urllib.error.HTTPError(req.full_url, codes.pop(0), "", {}, None)
+                return contextlib.closing(io.BytesIO(json.dumps({"choices": [{"message": {"content": "correct: yes"}}]}).encode()))
+            return patch.object(J.urllib.request, "urlopen", urlopen)
+        import contextlib
+        item = [{"question": "q", "response": "r", "answer": "a"}]
+        for codes, want, n in (((), [True], 1), ((503, 429), [True], 3), ((400,), [None], 1)):
+            asked.clear()
+            with answer(*codes):
+                self.assertEqual((judge.grade(item), len(asked)), (want, n))
+        for codes in ((402,), (500,) * 6):
+            with answer(*codes), self.assertRaises(self.tools.ServiceError):
+                judge.check()
+
+
 class AccuracyByRoundTest(unittest.TestCase):
     def test_the_answer_the_team_had_after_each_round(self):
         from rolemas import evaluate
