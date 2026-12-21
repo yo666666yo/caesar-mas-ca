@@ -24,8 +24,8 @@ def pct(x):
 def main():
     root = sys.argv[1] if len(sys.argv) > 1 else "results"
     benches = ("gaia", "browsecomp")
-    systems = [("qwen3", "Qwen3-4B / Qwen3-4B"), ("wideseek", "WideSeek-R1-4b / Qwen3-4B"), ("ours", "RolePO / RolePO")]
-    more = [("ours_planner", "RolePO / Qwen3-4B"), ("ours_worker", "WideSeek-R1-4b / RolePO"),
+    systems = [("qwen3", "Qwen3-4B / Qwen3-4B"), ("wideseek", "WideSeek-R1-4b / Qwen3-4B"), ("ours", "RoleMAS / RoleMAS")]
+    more = [("ours_planner", "RoleMAS / Qwen3-4B"), ("ours_worker", "WideSeek-R1-4b / RoleMAS"),
             ("wideseek_think", "WideSeek think / Qwen3-4B")]                                 # printed once they exist
     systems += [s for s in more if any(load(root, "{}_{}_decompose".format(b, s[0])) for b in benches)]
     print("{:26s} | {:>6s} {:>6s} {:>6s} {:>6s} {:>6s} {:>6s} | {:>6s} {:>6s} {:>6s}".format(

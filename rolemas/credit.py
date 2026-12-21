@@ -5,10 +5,9 @@ probability of the reference answer, given any set of reports) and `worker.read`
 is generated, no search is re-run and no judge model is called.
 
     groups[p][i]   the continuations of first-round plan i of question p (team.run_team): trajectories that share rounds[0]
-    assign_credit  -> PolicySample (prompt, token ids, advantage) for every reply of the Planner and every Worker step,
-                      ValueSample (reading context, target) for every reading
-
-Every sample carries the tokens that were sampled, with the end token only if it was sampled.
+    assign_credit  -> Samples (sequences.py): one for every reply of the Planner; for every Worker one with its whole
+                      conversation, which holds the advantage of each step and the target of the readings before each
+                      step, and a short one for the reading after the hand-off
 
 Weights. A first round is sampled once and continued B times, so a trajectory holds one first round and one of the B
 continuations. Second-round samples therefore count 1/B each, for both roles: a batch then weighs the two rounds as single
@@ -25,24 +24,10 @@ from . import planner_ca as PC
 from . import prompts as PR
 from . import team as T
 from . import worker_ca as WC
-from .generation import sampled_tokens
+from .stats import mean, spread
+from .sequences import Read, Sample
 
 Groups = List[List[List[T.Rollout]]]
-
-
-@dataclass
-class PolicySample:
-    prompt: str
-    completion: str      # text, for logs and tests
-    tokens: Tuple[int, ...]
-    advantage: float
-    role: str            # planner | worker
-
-
-@dataclass
-class ValueSample:
-    context: str
-    target: float
 
 
 @dataclass
@@ -92,11 +77,6 @@ def pearson(xs: Sequence[float], ys: Sequence[float]) -> Optional[float]:
     if sxx <= 1e-18 or syy <= 1e-18:
         return None
     return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / math.sqrt(sxx * syy)
-
-
-def mean(values: Sequence[float]) -> float:
-    values = list(values)
-    return sum(values) / len(values) if values else 0.0
 
 
 # ---- team score ------------------------------------------------------------------------------------------------------
@@ -160,8 +140,7 @@ def advantages(credits: Sequence[float], weights: Sequence[float]) -> Tuple[List
     return [c / scale * w / norm for c, w in zip(credits, weights)], scale
 
 
-def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, update: int,
-                  source: str = "web") -> Tuple[List[PolicySample], List[ValueSample], Dict]:
+def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, update: int) -> Tuple[List[Sample], Dict]:
     """worker: the model of the Workers, which carries the readings; aggregator: the frozen model behind the team score."""
     families = [family for group in groups for family in group]
     rollouts = [r for family in families for r in family]
@@ -192,24 +171,32 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
     # ---- 2. readings of the Workers' model ---------------------------------------------------------------------
     # Worker credit: the contribution of the report, predicted before every step and after the hand-off
     # Planner credit: the score of the report alone, predicted once before the Worker starts
-    contexts: List[str] = []
-    spans = []
-    for ln in done if step_level else []:
-        ctx = T.step_read_contexts(ln.plans, ln.k, ln.block, worker.chat)
-        ctx.append(T.handoff_read_context(ln.question, ln.plans, ln.k, ln.block, worker.chat, cfg, source))
-        spans.append((ln, len(contexts), len(ctx)))
-        contexts += ctx
-    n_steps = len(contexts)
-    if measured:
-        contexts += [T.alone_read_context(ln.question, ln.block.subtask, worker.chat, cfg, source) for ln in done]
-    values = [float(v) for v in worker.read(contexts)] if contexts else []
-    for ln, start, n in spans:
-        ln.block.readings = values[start:start + n]
-        if not ln.block.visible:
-            ln.block.readings[-1] = 0.0     # a discarded report contributes nothing, and that is known exactly
-    for ln, v in zip(done, values[n_steps:]):
-        ln.block.expected = v
-    value_samples = [ValueSample(c, ln.block.alone) for ln, c in zip(done, contexts[n_steps:])]
+    samples: List[Sample] = []              # one per Worker with its whole conversation, one per hand-off
+    whole: Dict[int, Sample] = {}
+    alone: Dict[int, Read] = {}
+    along: Dict[int, List[Read]] = {}       # before each step, then after the hand-off
+    for ln in done:
+        b, key = ln.block, id(ln.block)
+        whole[key] = Sample("worker", b.chat.ids)
+        samples.append(whole[key])
+        if step_level:
+            hand = T.handoff_sample(b, ln.plans, ln.k, worker)
+            whole[key].reads += T.step_reads(b, ln.plans, ln.k, worker)
+            along[key] = whole[key].reads + hand.reads
+            samples.append(hand)
+        if measured:
+            alone[key] = T.alone_read(b, worker)
+            whole[key].reads.append(alone[key])
+    value = {}
+    if step_level or measured:
+        value = {id(rd): v for s, values in zip(samples, worker.read(samples)) for rd, v in zip(s.reads, values)}
+    for ln in done:
+        b, key = ln.block, id(ln.block)
+        b.readings = [value[id(rd)] for rd in along.get(key, [])]
+        if b.readings and not b.visible:
+            b.readings[-1] = 0.0            # a discarded report contributes nothing, and that is known exactly
+        if measured:
+            b.expected, alone[key].target = value[id(alone[key])], b.alone
 
     # ---- 3. Worker credit: one number per step -----------------------------------------------------------------
     lam = WC.annealed(update, cfg.warmup_updates, cfg.gae_lambda)
@@ -220,22 +207,21 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
         for r, a in zip(members, PC.group_relative([r.score for r in members])):
             team_credit[id(r)] = a
     mean_contribution = mean(ln.block.contribution for ln in done)
-    for ln, start, n in spans:
+    for ln in done:
         b = ln.block
-        b.advantages, targets = WC.worker_credit(b.readings, b.contribution, b.status == E.FABRICATED,
-                                                 lam, cfg.gamma, w, cfg.c_min)
-        value_samples += [ValueSample(c, t) for c, t in zip(contexts[start:start + n], targets)]
-    if not step_level:                      # ablations: every step of a Worker gets the same number
-        for ln in done:
-            if cfg.worker_credit == "report":
-                same = ln.block.contribution - mean_contribution
-            else:
-                same = mean(team_credit[id(r)] for r in ln.trajectories)
-            ln.block.advantages = [same] * len(ln.block.steps)
-    steps = [(ln, s, a) for ln in done for s, a in zip(ln.block.steps, ln.block.advantages)]
+        if step_level:
+            b.advantages, targets = WC.worker_credit(b.readings, b.contribution, b.status == E.FABRICATED,
+                                                     lam, cfg.gamma, w, cfg.c_min)
+            for rd, target in zip(along[id(b)], targets):
+                rd.target = target
+        elif cfg.worker_credit == "report":     # the ablations: every step of a Worker gets the same number
+            b.advantages = [b.contribution - mean_contribution] * len(b.steps)
+        else:
+            b.advantages = [mean(team_credit[id(r)] for r in ln.trajectories)] * len(b.steps)
+    steps = [(ln, step.completion, a) for ln in done for step, a in zip(ln.block.steps, ln.block.advantages)]
     adv, worker_scale = advantages([a for _, _, a in steps], [ln.weight for ln, _, _ in steps])
-    policy_samples = [PolicySample(s.prompt, s.completion, sampled_tokens(s.completion), a, "worker")
-                      for (_, s, _), a in zip(steps, adv)]
+    for (ln, reply, _), a in zip(steps, adv):
+        whole[id(ln.block)].replies.append((reply.start, reply.end, a))
 
     # ---- 4. Planner credit: each round against the plans written from the same state ---------------------------
     beta_fit = state.beta.beta() if measured else 0.0
@@ -264,8 +250,7 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
             for r, a in zip(family, a2):
                 replies += [(rd, 1, a, 1.0 / len(family)) for rd in r.rounds[1:]]
     adv, planner_scale = advantages([a for _, _, a, _ in replies], [weight for _, _, _, weight in replies])
-    policy_samples += [PolicySample(rd.prompt, str(rd.text), sampled_tokens(rd.text), a, "planner")
-                       for (rd, _, _, _), a in zip(replies, adv)]
+    samples += [Sample("planner", rd.chat.ids, [(rd.text.start, rd.text.end, a)]) for (rd, _, _, _), a in zip(replies, adv)]
 
     # ---- 5. history for the next update (never used for the current one) ---------------------------------------
     if measured:
@@ -292,12 +277,15 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
         "alone_mean": mean(ln.block.alone for ln in done), "luck_abs": mean(abs(d) for d in luck.values()),
         "worker_scale": worker_scale, "planner_scale": planner_scale,
         "planner_credit_abs": [mean(abs(a) for _, t, a, _ in replies if t == i) for i in range(cfg.rounds)],
-        "planner_samples": len(replies), "worker_samples": len(steps), "value_samples": len(value_samples),
+        "planner_samples": len(replies), "worker_samples": len(steps), "value_samples": sum(len(s.reads) for s in samples),
         "aggregator_passes": scorer.calls,
+        # how long the Workers really are: steps (the report included), tokens of the conversation, and how many were told to stop
+        "steps": spread([len(ln.block.steps) for ln in done]), "tokens": spread([len(ln.block.chat.ids) for ln in done]),
+        "forced": {why: sum(ln.block.forced == why for ln in done) for why in ("calls", "length")},
     })
     if second_rounds:
         info["second_round"] = {
             "done": mean(rd.done for rd in second_rounds), "malformed": mean(rd.meta["malformed"] for rd in second_rounds),
             "uses": mean(bool(used) for used in second_lines), "invalid_uses": sum(rd.meta["invalid_uses"] for rd in second_rounds),
             "same_outcome": mean(len({r.score for r in family}) == 1 for family in families)}
-    return policy_samples, value_samples, info
+    return samples, info

@@ -1,15 +1,20 @@
-"""One model: batched generation, forward-only scoring and the clipped update.
+"""One model: generation of conversations, forward-only scoring and the clipped update.
 
 The Planner, the Workers and the frozen Aggregator (trainable=False) are three instances of this class. The model of the
 Workers also produces the reading: two reserved vocabulary entries are never sampled, and the difference of their logits at
 the end of a reading context is the reading (the SAPO parameterisation). There is no critic network.
 
-    generate(prompts, max_new, greedy)          sampling with temperature / top-k, reserved tokens suppressed; returns
-                                                the text with the sampled tokens and the stop reason (Generated)
+    converse(prompts, act, max_new, greedy)     writes whole conversations: temperature / top-k sampling, reserved tokens
+                                                suppressed, keys and values cached between the replies (decoding.py)
     logprob(prompts, completions)               log-probability of a text under the plain model (team score)
     sample_logprob(prompts, token_ids)          log-probability of tokens under the sampling distribution (checks, tests)
-    read(contexts)                              readings, forward only
-    update(policy_samples, value_samples, ...)  PPO clipped objective under the sampling distribution + reading regression
+    read(samples)                               the readings of every sample, forward only
+    update(samples, ...)                        PPO clipped objective under the sampling distribution + reading regression
+
+One forward pass per conversation. read() and update() run through a Sample (sequences.py) once, however many replies and
+readings it has. The replies are scored where they stand. The suffix of each reading is placed after the conversation, takes
+the positions that follow its cut, and may attend to the conversation up to the cut and to itself, so the model computes
+exactly what it would for "the conversation up to the cut, then the suffix" alone, and nothing else sees the suffix.
 
 Full-parameter training as in the lab's earlier runs: the bf16 model lives on the GPU; with offload=True the fp32
 master weights and the AdamW moments live in (pinned) CPU memory, and the optimiser step runs there.
@@ -19,15 +24,17 @@ from __future__ import annotations
 import glob
 import os
 from contextlib import contextmanager
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from unittest.mock import patch
 
 import torch
 
-from .generation import Generated, cut_at_stop
+from . import decoding
 from .policy_batches import budget_batches
+from .sequences import Conversation, Sample, Template
 
 MASTER_FILE = "master_fp32.pt"
+MASK_CELLS = 600_000_000        # rows x length x length of one attention mask: two rows of 16k tokens
 
 
 @contextmanager
@@ -84,6 +91,7 @@ class Policy:
         declared = getattr(self.model.generation_config, "eos_token_id", None)      # Qwen3 declares two end tokens
         declared = declared if isinstance(declared, (list, tuple)) else [declared]
         self.eos_ids = sorted({int(t) for t in [self.tok.eos_token_id, *declared] if t is not None})
+        self.template = Template(self._render, self.encode)
         self.model.config.use_cache = False
         if self.grad_ckpt:
             self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -111,79 +119,85 @@ class Policy:
         return int(ids[0])
 
     # ---- prompts ----------------------------------------------------------------------------------------------
-    def chat(self, messages: List[Dict]) -> str:
-        return self.tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
+    def _render(self, messages: List[Dict], add_generation_prompt: bool = True) -> str:
+        return self.tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=add_generation_prompt,
                                             enable_thinking=self.enable_thinking)
 
-    def _encode(self, text: str) -> List[int]:
+    def chat(self, messages: List[Dict]) -> str:
+        return self._render(messages)
+
+    def encode(self, text: str) -> List[int]:
         return self.tok(text, add_special_tokens=False)["input_ids"]
 
-    def _pad(self, rows: Sequence[List[int]]):
-        L = max(len(r) for r in rows)
-        ids = torch.full((len(rows), L), self.tok.pad_token_id, dtype=torch.long)
-        att = torch.zeros((len(rows), L), dtype=torch.long)
+    def clip(self, text: str, n: int) -> str:
+        ids = self.encode(text)
+        return text if len(ids) <= n else self.tok.decode(ids[:n], skip_special_tokens=True)
+
+    # ---- forward passes ------------------------------------------------------------------------------------------
+    def _hidden(self, ids, mask=None, position=None):
+        """Without a mask every row is a plain sequence, padded at its end: no token looks at the padding behind it."""
+        with explicit_kv_sdpa(self.explicit_kv):
+            if mask is None:
+                return self.body(input_ids=ids).last_hidden_state
+            return self.body(input_ids=ids, attention_mask=mask, position_ids=position).last_hidden_state
+
+    def _pad(self, rows: Sequence[Sequence[int]]):
+        ids = torch.full((len(rows), max(len(r) for r in rows)), self.tok.pad_token_id, dtype=torch.long)
         for b, r in enumerate(rows):
             ids[b, :len(r)] = torch.tensor(r, dtype=torch.long)
-            att[b, :len(r)] = 1
-        return ids.to(self.device), att.to(self.device)
+        return ids.to(self.device)
 
-    def _hidden(self, ids, att):
-        with explicit_kv_sdpa(self.explicit_kv):
-            return self.body(input_ids=ids, attention_mask=att).last_hidden_state
+    def _pack(self, samples: Sequence[Sample]):
+        """-> (ids, mask, positions) of one batch, and per sample the column at which each reading is taken."""
+        ids = self._pad([list(s.ids) + [t for r in s.reads for t in r.suffix] for s in samples])
+        mask = position = None
+        if any(s.branched for s in samples):
+            n = ids.shape[1]
+            mask = torch.ones((n, n), dtype=torch.bool, device=self.device).tril().repeat(len(samples), 1, 1, 1)
+            position = torch.arange(n, device=self.device).repeat(len(samples), 1)
+        columns = []
+        for b, s in enumerate(samples):
+            end, at = len(s.ids), []
+            for r in s.reads:
+                start, end = end, end + len(r.suffix)
+                if mask is not None:
+                    mask[b, 0, start:end, r.cut:start] = False
+                    position[b, start:end] = torch.arange(r.cut, r.cut + len(r.suffix), device=self.device)
+                at.append(end - 1)
+            columns.append(at)
+        return ids, mask, position, columns
+
+    def _batches(self, samples: Sequence[Sample], tokens: int, rows: Optional[Sequence[int]] = None) -> List[List[int]]:
+        """Branched samples need a mask, plain ones do not: they are never mixed."""
+        out = []
+        for branched in (True, False):
+            index = [i for i, s in enumerate(samples) if s.branched == branched]
+            out += [[index[j] for j in chunk] for chunk in budget_batches(
+                [samples[i].size for i in index], tokens, rows=[rows[i] for i in index] if rows else None,
+                row_budget=self.row_budget if rows else 0, square_budget=MASK_CELLS if branched else 0)]
+        return out
 
     # ---- generation -------------------------------------------------------------------------------------------
     @torch.no_grad()
-    def generate(self, prompts: List[str], max_new: int, greedy: bool = False) -> List[Generated]:
-        if not prompts:
-            return []
-        model = self.model
-        was_training = model.training
-        model.eval()
-        if self.grad_ckpt:
-            model.gradient_checkpointing_disable()
-        model.config.use_cache = True
-        self.tok.padding_side = "left"
-        ids = [self._encode(p) for p in prompts]
-        out: List[Optional[Generated]] = [None] * len(prompts)
-        sample = dict(do_sample=False) if greedy else dict(do_sample=True, temperature=self.temperature,
-                                                           top_k=self.top_k, top_p=1.0)
-        try:
-            for chunk in budget_batches([len(x) + max_new for x in ids], self.gen_tokens):
-                for i, text in zip(chunk, self._generate_chunk([ids[i] for i in chunk], max_new, sample)):
-                    out[i] = text
-        finally:
-            self.tok.padding_side = "right"
-            model.config.use_cache = False
-            if self.grad_ckpt:
-                model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-            if was_training:
-                model.train()
-        return out  # type: ignore[return-value]
+    def converse(self, prompts: Sequence[str], act: Callable, max_new: int, greedy: bool = False) -> List[Conversation]:
+        """Every prompt opens a conversation, which goes on until act() has no further message for it (team.py)."""
+        chats = [Conversation(self.encode(p)) for p in prompts]
+        self.model.eval()
+        with decoding.with_cached_attention(self.model):
+            self.gen_tokens = decoding.converse(self, chats, act, max_new, greedy, self.gen_tokens)
+        return chats
 
-    def _generate_chunk(self, chunk_ids, max_new, sample):
-        """One padded generate call; when the kernel or the memory rejects the batch it is split in half."""
-        enc = self.tok.pad({"input_ids": chunk_ids}, return_tensors="pt").to(self.device)
-        try:
-            with explicit_kv_sdpa(self.explicit_kv):
-                gen = self.model.generate(**enc, max_new_tokens=max_new, pad_token_id=self.tok.pad_token_id,
-                                          eos_token_id=self.eos_ids, use_cache=True, repetition_penalty=1.0,
-                                          suppress_tokens=list(self.read_ids), **sample)
-        except RuntimeError as exc:
-            if len(chunk_ids) == 1:
-                raise
-            print("[generate] split a batch of {} after: {}".format(len(chunk_ids), str(exc)[:200]), flush=True)
-            del enc
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            half = len(chunk_ids) // 2
-            return (self._generate_chunk(chunk_ids[:half], max_new, sample)
-                    + self._generate_chunk(chunk_ids[half:], max_new, sample))
-        rows = [cut_at_stop(row, self.eos_ids) for row in gen[:, enc["input_ids"].shape[1]:].tolist()]
-        texts = self.tok.batch_decode([list(ids) for ids, _ in rows], skip_special_tokens=True)
-        return [Generated(text, ids, stopped) for text, (ids, stopped) in zip(texts, rows)]
+    def next_tokens(self, hidden, greedy: bool):
+        logits = self._sampling_logits(hidden)
+        if greedy:
+            return logits.argmax(-1)
+        keep = self._top_k_mask(logits)
+        if keep is not None:
+            logits = logits.masked_fill(~keep, float("-inf"))
+        return torch.multinomial(torch.softmax(logits, -1), 1)[:, 0]
 
     # ---- the sampling distribution --------------------------------------------------------------------------------
-    # generate(), update() and sample_logprob() all use this one definition: reserved readout tokens removed, logits
+    # converse(), update() and sample_logprob() all use this one definition: reserved readout tokens removed, logits
     # divided by the temperature, then everything below the k-th largest logit removed (ties with it are kept).
     def _sampling_logits(self, h):
         logits = self.head(h).float()
@@ -244,8 +258,7 @@ class Policy:
         keep = [i for i, (_, c) in enumerate(seqs) if c]
         for chunk in budget_batches([len(seqs[i][0]) + len(seqs[i][1]) for i in keep], self.gen_tokens):
             chunk = [keep[j] for j in chunk]
-            ids, att = self._pad([list(seqs[i][0]) + list(seqs[i][1]) for i in chunk])
-            hidden = self._hidden(ids, att)
+            hidden = self._hidden(self._pad([list(seqs[i][0]) + list(seqs[i][1]) for i in chunk]))
             rows, cols, targets, owner = [], [], [], []
             for b, i in enumerate(chunk):
                 p, c = seqs[i]
@@ -269,17 +282,17 @@ class Policy:
     def logprob(self, prompts: Sequence[str], completions: Sequence[str]) -> List[float]:
         """Log-probability of a given text under the plain model (temperature 1, no truncation). This is the team
         score's "probability of the reference answer"; it is NOT the probability of a sampled action."""
-        return self._score([(self._encode(p), self._encode(c)) for p, c in zip(prompts, completions)],
+        return self._score([(self.encode(p), self.encode(c)) for p, c in zip(prompts, completions)],
                            self._raw_logprobs)
 
     def sample_logprob(self, prompts: Sequence[str], token_ids: Sequence[Sequence[int]]) -> List[float]:
-        """Log-probability that generate() samples exactly these tokens after the prompt; -inf when the truncated
+        """Log-probability that converse() samples exactly these tokens after the prompt; -inf when the truncated
         distribution cannot produce them."""
-        return self._score([(self._encode(p), list(c)) for p, c in zip(prompts, token_ids)], self._sampling_logprobs)
+        return self._score([(self.encode(p), list(c)) for p, c in zip(prompts, token_ids)], self._sampling_logprobs)
 
     def completion_ids(self, text: str) -> Tuple[int, ...]:
         """The tokens of a text followed by the end token."""
-        return tuple(self._encode(text)) + (int(self.tok.eos_token_id),)
+        return tuple(self.encode(text)) + (int(self.tok.eos_token_id),)
 
     def _readout(self, h):
         w = self.head.weight[self.read_ids].float()
@@ -287,59 +300,49 @@ class Policy:
         return self.readout_scale * (z[:, 0] - z[:, 1])
 
     @torch.no_grad()
-    def read(self, contexts: Sequence[str]) -> List[float]:
-        """The reading at the end of each context: scale * (logit of the plus token - logit of the minus token)."""
-        seqs = [self._encode(c) for c in contexts]
-        out = [0.0] * len(seqs)
+    def read(self, samples: Sequence[Sample]) -> List[List[float]]:
+        """The readings of every sample: scale * (logit of the plus token - logit of the minus token)."""
+        out: List[List[float]] = [[] for _ in samples]
         self.model.eval()
-        for chunk in budget_batches([len(s) for s in seqs], self.gen_tokens):
-            ids, att = self._pad([seqs[i] for i in chunk])
-            hidden = self._hidden(ids, att)
-            last = torch.tensor([len(seqs[i]) - 1 for i in chunk], device=self.device)
-            v = self._readout(hidden[torch.arange(len(chunk), device=self.device), last])
-            for b, i in enumerate(chunk):
-                out[i] = float(v[b])
-            del hidden
+        index = [i for i, s in enumerate(samples) if s.reads]
+        for chunk in self._batches([samples[i] for i in index], self.gen_tokens):
+            chunk = [index[j] for j in chunk]
+            ids, mask, position, columns = self._pack([samples[i] for i in chunk])
+            hidden = self._hidden(ids, mask, position)
+            rows = [b for b, at in enumerate(columns) for _ in at]
+            v = self._readout(hidden[torch.tensor(rows, device=self.device),
+                                     torch.tensor([c for at in columns for c in at], device=self.device)])
+            for b, value in zip(rows, v.tolist()):
+                out[chunk[b]].append(value)
+            del hidden, mask
         return out
 
     # ---- update -----------------------------------------------------------------------------------------------
-    def update(self, policy_samples: Sequence[Tuple[str, Sequence[int], float]], value_samples: Sequence[Tuple[str, float]],
-               clip_eps: float = 0.2, epochs: int = 2, value_coef: float = 0.5, max_grad_norm: float = 1.0,
-               max_seq_tokens: int = 8192) -> Dict[str, float]:
-        """policy_samples: (prompt, sampled token ids, advantage); every token of a completion shares its advantage
-        and a completion counts once whatever its length. The ids are trained on as they are: the end token is in
-        them only if it was sampled, so a reply cut at the length limit gets no stop. value_samples: (reading context, target).
+    def update(self, samples: Sequence[Sample], clip_eps: float = 0.2, epochs: int = 2, value_coef: float = 0.5,
+               max_grad_norm: float = 1.0, max_seq_tokens: int = 16384) -> Dict[str, float]:
+        """loss = - mean over replies [ mean over tokens min(r * A, clip(r, 1 - eps, 1 + eps) * A) ]
+               + value_coef * mean over readings (V - target)^2
 
-        loss = - mean_steps [ mean_tokens min(r * A, clip(r, 1 - eps, 1 + eps) * A) ]  +  value_coef * mean (V - target)^2
-
-        with r the ratio of the current to the pre-update token probability, both under the distribution that
-        generate() samples from (temperature, top-k, reserved tokens removed). `epochs` optimiser steps are taken on
-        the batch; in the first one r = 1, so the old log-probabilities are simply recorded there, together with the
-        top-k set of every position. Later steps keep that set: it is where the tokens were drawn from, and a set
-        that moves with the parameters would give ratios of exactly 0 without a gradient.
+        Every token of a reply shares its advantage A, and a reply counts once whatever its length. The sampled tokens are
+        trained on as they are: the end token is among them only if it was sampled, so a reply cut at the length limit gets no
+        stop. r is the ratio of the current to the pre-update token probability, both under the distribution that converse()
+        samples from (temperature, top-k, reserved tokens removed). `epochs` optimiser steps are taken on the batch; in the
+        first one r = 1, so the old log-probabilities are simply recorded there, together with the top-k set of every position.
+        Later steps keep that set: it is where the tokens were drawn from, and a set that moves with the parameters would give
+        ratios of exactly 0 without a gradient.
         """
         assert self.trainable, "this Policy was loaded for inference only"
-        seqs: List[Tuple[str, List[int], List[int], float]] = []
-        skipped = 0
-        for p, c, a in policy_samples:
-            if abs(a) <= 1e-8:
-                continue
-            pi, ci = self._encode(p), list(c)
-            if not pi or not ci or len(pi) + len(ci) > max_seq_tokens:
+        kept, skipped = [], 0
+        for s in samples:
+            replies = [r for r in s.replies if abs(r[2]) > 1e-8]
+            if len(s.ids) > max_seq_tokens:         # does not happen to Workers, who hand in their report before
                 skipped += 1
-                continue
-            seqs.append(("pi", pi, ci, float(a)))
-        for ctx, target in value_samples:
-            ids = self._encode(ctx)
-            if not ids or len(ids) > max_seq_tokens:
-                skipped += 1
-                continue
-            seqs.append(("v", ids, [], float(target)))
-        count_pi = sum(1 for s in seqs if s[0] == "pi")
-        count_v = len(seqs) - count_pi
+            elif replies or s.reads:
+                kept.append(Sample(s.role, s.ids, replies, s.reads))
+        count_pi, count_v = sum(len(s.replies) for s in kept), sum(len(s.reads) for s in kept)
         n_pi, n_v = max(1, count_pi), max(1, count_v)
-        batches = budget_batches([len(s[1]) + len(s[2]) for s in seqs], self.train_tokens,
-                                 rows=[len(s[2]) for s in seqs], row_budget=self.row_budget)
+        n_tokens = [sum(e - a for a, e, _ in s.replies) for s in kept]
+        batches = self._batches(kept, self.train_tokens, rows=n_tokens)
         old: Dict[int, torch.Tensor] = {}           # per micro-batch: log-probabilities before the update
         supports: Dict[int, Optional[Tuple]] = {}   # per micro-batch: the top-k sets the tokens were drawn from
         support_added = 0
@@ -350,25 +353,23 @@ class Policy:
                 p.grad = None
             self.opt.zero_grad(set_to_none=True)
             loss_pi_sum = loss_v_sum = 0.0
-            clipped = n_tokens = 0
+            clipped = 0
             kl = 0.0
             for j, chunk in enumerate(batches):
-                ids, att = self._pad([seqs[i][1] + seqs[i][2] for i in chunk])
-                hidden = self._hidden(ids, att)
+                ids, mask, position, columns = self._pack([kept[i] for i in chunk])
+                hidden = self._hidden(ids, mask, position)
                 rows, cols, targets, adv, inv_len, vrows, vcols, vtargets = [], [], [], [], [], [], [], []
                 for b, i in enumerate(chunk):
-                    kind, p, c, number = seqs[i]
-                    if kind == "pi":
-                        for t in range(len(c)):
-                            rows.append(b)
-                            cols.append(len(p) + t - 1)
-                            targets.append(c[t])
-                            adv.append(number)
-                            inv_len.append(1.0 / len(c))
-                    else:
-                        vrows.append(b)
-                        vcols.append(len(p) - 1)
-                        vtargets.append(number)
+                    s = kept[i]
+                    for start, end, a in s.replies:     # the hidden state before a token predicts it
+                        rows += [b] * (end - start)
+                        cols += range(start - 1, end - 1)
+                        targets += s.ids[start:end]
+                        adv += [a] * (end - start)
+                        inv_len += [1.0 / (end - start)] * (end - start)
+                    vrows += [b] * len(s.reads)
+                    vcols += columns[b]
+                    vtargets += [r.target for r in s.reads]
                 loss = hidden.new_zeros((), dtype=torch.float32)
                 if rows:
                     h = hidden[torch.tensor(rows, device=self.device), torch.tensor(cols, device=self.device)]
@@ -396,10 +397,8 @@ class Policy:
                     loss_pi_sum += float(loss_pi.detach())
                     clipped += int(((ratio.detach() - 1.0).abs() > clip_eps).sum())
                     kl += float((old_lp - logp.detach()).sum())
-                    n_tokens += len(rows)
                 if vrows:
-                    hv = hidden[torch.tensor(vrows, device=self.device), torch.tensor(vcols, device=self.device)]
-                    v = self._readout(hv)
+                    v = self._readout(hidden[torch.tensor(vrows, device=self.device), torch.tensor(vcols, device=self.device)])
                     target = torch.tensor(vtargets, device=self.device, dtype=torch.float32)
                     loss_v = value_coef * ((v - target) ** 2).sum() / n_v
                     loss = loss + loss_v
@@ -410,13 +409,14 @@ class Policy:
                     # gradient checkpointing re-runs the forward pass inside backward(): it must take the same path
                     with explicit_kv_sdpa(self.explicit_kv):
                         loss.backward()
-                del hidden, loss
+                del hidden, loss, mask
             stats["grad_norm"] = self._step(max_grad_norm)
             stats["loss_pi"], stats["loss_v"] = loss_pi_sum, loss_v_sum
-            stats["clip_frac"] = clipped / max(1, n_tokens)
-            stats["approx_kl"] = kl / max(1, n_tokens)
+            stats["clip_frac"] = clipped / max(1, sum(n_tokens))
+            stats["approx_kl"] = kl / max(1, sum(n_tokens))
         stats.update({"policy_steps": count_pi, "value_rows": count_v, "skipped": skipped, "epochs": epochs,
-                      "policy_tokens": sum(len(s[2]) for s in seqs), "support_added": support_added})
+                      "sequences": len(kept), "policy_tokens": sum(n_tokens), "support_added": support_added,
+                      "forward_tokens": sum(len(c) * max(kept[i].size for i in c) for c in batches)})
         return stats
 
     def _step(self, max_grad_norm: float) -> float:

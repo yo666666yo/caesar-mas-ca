@@ -16,13 +16,15 @@ class Config:
     # ---- team ------------------------------------------------------------------------------------------------
     rounds: int = 2                # most rounds of plan and execution (1: the single-round ablation)
     max_lines: int = 4             # K_max: most subtasks (lines) a plan may contain, in each round
-    worker_tool_calls: int = 4     # tool calls a Worker may make; the next step must be its report
+    worker_tool_calls: int = 19    # tool calls a Worker may make; the next step must be its report, so at most 20 steps
+    max_seq_tokens: int = 16384    # longest conversation of a Worker: it hands in its report before it gets longer
     search_topk: int = 3           # results returned per search
     passage_words: int = 120       # words of each search result shown to the Worker
     open_words: int = 400          # words shown when a Worker opens a result
+    max_shown_tokens: int = 800    # what one tool call may show, for text in which words are long or not separated by spaces
     max_new_planner: int = 192     # generation budgets (tokens): the first-round plan
     max_new_second_plan: int = 256  # the second-round plan (its lines also carry facts and "(uses report N)")
-    max_new_report: int = 320      # every Worker turn (a tool call or the report)
+    max_new_report: int = 512      # every Worker turn (a tool call or the report)
     max_new_answer: int = 64
     # ---- sampling during training rollouts -------------------------------------------------------------------
     temperature: float = 1.0
@@ -39,9 +41,9 @@ class Config:
     ppo_epochs: int = 2            # optimiser steps per batch; the clip is active from the second one
     clip_eps: float = 0.2
     value_coef: float = 0.5        # weight of the reading regression loss
-    train_tokens: int = 16384      # token budget of one training micro-batch (padded length x rows)
-    gen_tokens: int = 128000       # token budget of one generation / scoring micro-batch
-    max_seq_tokens: int = 8192     # longer training sequences are skipped (and counted in the log)
+    train_tokens: int = 16384      # token budget of one training micro-batch (padded length x rows); longer ones go alone
+    gen_tokens: int = 200000       # tokens x rows held in the KV cache during generation (0.15 MB each for a 4B model), and
+                                   # the token budget of one scoring batch
     # ---- reading (two reserved tokens, SAPO style) -----------------------------------------------------------
     readout_plus: str = "<|box_start|>"
     readout_minus: str = "<|box_end|>"
@@ -99,6 +101,7 @@ class Config:
         assert self.rounds == 2 or self.branches == 1, "a single round has no continuations: set branches to 1"
         assert 0.0 <= self.gae_lambda <= 1.0 and 0.0 <= self.terminal_weight <= 1.0
         assert self.ppo_epochs >= 1 and self.n_buckets >= 1
+        assert self.max_seq_tokens >= 4 * (self.max_new_report + self.max_shown_tokens), "too short for a few steps"
 
 
 def parse_value(text: str) -> Any:

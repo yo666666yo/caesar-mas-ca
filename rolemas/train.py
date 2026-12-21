@@ -1,7 +1,7 @@
-"""One training run of RolePO: full-parameter updates of the Planner and of the Workers; the Aggregator is frozen.
+"""One training run of RoleMAS: full-parameter updates of the Planner and of the Workers; the Aggregator is frozen.
 
-    python -m rolepo.train --planner-model <WideSeek-R1-4b> --worker-model <Qwen3-4B-Instruct-2507> \
-        --out runs/rolepo_s1 --seed 1 \
+    python -m rolemas.train --planner-model <WideSeek-R1-4b> --worker-model <Qwen3-4B-Instruct-2507> \
+        --out runs/rolemas_s1 --seed 1 \
         --train-kind bcp --train-data <browsecomp-plus dir> --search bm25 --index <bm25 index> --offload
 
 Three models. The Planner continues from WideSeek-R1-4b and the Workers from Qwen3-4B-Instruct-2507; both are trained. The
@@ -12,9 +12,10 @@ of the readings update the Worker model.
 
 Per update: P questions; for each the Planner writes G first-round plans, every plan is executed once, and every outcome is
 continued by B second-round plans (or DONE), each executed once (sampling). Then, with forward passes only
-(rolepo/credit.py): the team scores, the leave-one-out contribution of every report, its score on its own, the readings, the
-step-level Worker credit, and the credit of the Planner in each round. One clipped update on every reply of the Planner and every Worker step,
-plus the regression of the readings.
+(rolemas/credit.py): the team scores, the leave-one-out contribution of every report, its score on its own, the readings, the
+step-level Worker credit, and the credit of the Planner in each round. One clipped update on every reply of the Planner and
+every Worker step, plus the regression of the readings. After the first update the run prints how many steps the Workers took,
+how long their conversations are, and how long the rest will take.
 
 Output: <out>/final_model/planner and <out>/final_model/worker. The Aggregator is not saved: it is the released model.
 
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -59,15 +61,13 @@ def dev_eval(team, tools, rows, cfg, source, seed):
             "by_qid": {r.qid: h for r, h in zip(rollouts, final)}}
 
 
-def update_models(models, policy_samples, value_samples, cfg):
+def update_models(models, samples, cfg):
     """One clipped update per trained model, on the samples of its own role. models: {"planner": ..., "worker": ...}. A model
     whose loss or gradient is not finite reports {"failed": reason} instead of its statistics."""
     out = {}
     for name, model in models.items():
-        samples = [(s.prompt, s.tokens, s.advantage) for s in policy_samples if s.role == name]
-        values = [(v.context, v.target) for v in value_samples] if name == "worker" else []
         try:
-            out[name] = model.update(samples, values, clip_eps=cfg.clip_eps, epochs=cfg.ppo_epochs,
+            out[name] = model.update([s for s in samples if s.role == name], clip_eps=cfg.clip_eps, epochs=cfg.ppo_epochs,
                                      value_coef=cfg.value_coef, max_grad_norm=cfg.max_grad_norm,
                                      max_seq_tokens=cfg.max_seq_tokens)
         except FloatingPointError as exc:
@@ -85,10 +85,23 @@ def sample_record(r):
     return {"qid": r.qid, "gold": r.gold, "first_answer": r.first_answer, "first_score": r.first_score,
             "answer": r.answer_text, "score": r.score,
             "rounds": [{"reply": str(rd.text), "plan": rd.lines, "uses": rd.uses, "done": rd.done, "meta": rd.meta,
-                        "workers": [{"subtask": b.subtask, "status": b.status, "contribution": b.contribution,
+                        "workers": [{"subtask": b.subtask, "status": b.status, "forced": b.forced, "contribution": b.contribution,
                                      "alone": b.alone, "expected": b.expected, "readings": b.readings, "advantages": b.advantages,
                                      "steps": [[s.kind, s.completion, s.completion.stopped] for s in b.steps]}
                                     for b in rd.blocks]} for rd in r.rounds]}
+
+
+def describe_workers(info, rec, left):
+    """Printed after the first update: how long the Workers really are, and what the rest of the run will take."""
+    steps, tokens, forced, n = info["steps"], info["tokens"], info["forced"], max(1, rec["workers_run"])
+    print("  {} Workers: {:.1f} steps on average (90% within {}, longest {}); conversations of {:.0f} tokens on average (90% within "
+          "{}, longest {})".format(rec["workers_run"], steps.get("mean", 0), steps.get("p90"), steps.get("max"),
+                                   tokens.get("mean", 0), tokens.get("p90"), tokens.get("max")))
+    print("  told to hand in: {:.0%} at the call limit, {:.0%} at the length limit; {} replies cut at the token limit".format(
+        forced["calls"] / n, forced["length"] / n, info["worker_steps_cut"]))
+    print("  generation {:.0f} s, credit {:.0f} s, update {:.0f} s, at most {} GB; about {:.0f} h for the {} updates that are left"
+          .format(rec["sec_generate"], rec["sec_credit"], rec["sec_update"], rec["max_mem_gb"], left * rec["sec_total"] / 3600, left),
+          flush=True)
 
 
 def main():
@@ -101,7 +114,7 @@ def main():
     ap.add_argument("--train-data", required=True, help="BrowseComp-Plus directory, or a JSONL of question / answer")
     ap.add_argument("--dev-data", default="", help="JSONL of held-out questions (bcp: the test split is used)")
     ap.add_argument("--search", default="bm25", choices=["bm25", "tavily"])
-    ap.add_argument("--index", default="", help="BM25 index directory (python -m rolepo.tools build ...)")
+    ap.add_argument("--index", default="", help="BM25 index directory (python -m rolemas.tools build ...)")
     ap.add_argument("--cache", default="", help="web search cache directory (with --search tavily)")
     ap.add_argument("--config", default="", help="JSON file overriding the defaults (configs/default.json)")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override one setting")
@@ -113,6 +126,7 @@ def main():
     args = ap.parse_args()
     args.aggregator_model = args.aggregator_model or args.worker_model
 
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")     # the cache changes its size all the time
     import torch
 
     from .policy import Policy
@@ -204,10 +218,10 @@ def main():
         rollouts = [r for family in families for r in family]
         t_gen = time.time() - t0
         t1 = time.time()
-        policy_samples, value_samples, info = CR.assign_credit(groups, models["worker"], aggregator, cfg, state, u, source)
+        samples, info = CR.assign_credit(groups, models["worker"], aggregator, cfg, state, u)
         t_credit = time.time() - t1
         t2 = time.time()
-        upd = update_models(models, policy_samples, value_samples, cfg)
+        upd = update_models(models, samples, cfg)
         skipped_in_row = skipped_in_row + 1 if any("failed" in v for v in upd.values()) else 0
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -227,6 +241,8 @@ def main():
         print("[u{}] S={:.3f} (first round {:.3f}) acc={:.3f} beta={:.2f} done={:.2f} gen={:.0f}s credit={:.0f}s total={:.0f}s".format(
             u, info["score_mean"], info["first_score_mean"], rec["accuracy_rule_sampled"], info["beta"],
             info.get("second_round", {}).get("done", 1.0), t_gen, t_credit, rec["sec_total"]), flush=True)
+        if u == start:
+            describe_workers(info, rec, cfg.updates - u - 1)
         if u == 0 or (u + 1) % 5 == 0:
             for b, r in enumerate(families[0]):                 # the continuations of one first round
                 append_json(out / "samples.jsonl", dict(update=u, branch=b, **sample_record(r)))

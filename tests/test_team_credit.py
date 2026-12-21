@@ -15,17 +15,18 @@ from __future__ import annotations
 import math
 import re
 import unittest
+from typing import NamedTuple, Tuple
 
-from rolepo import credit as CR
-from rolepo import evaluate as EV
-from rolepo import evidence as E
-from rolepo import planner_ca as PC
-from rolepo import prompts as PR
-from rolepo import team as T
-from rolepo import train as TR
-from rolepo.config import Config
-from rolepo.generation import Generated, cut_at_stop, sampled_tokens
-from rolepo.tools import StaticTools
+from rolemas import credit as CR
+from rolemas import evaluate as EV
+from rolemas import evidence as E
+from rolemas import planner_ca as PC
+from rolemas import prompts as PR
+from rolemas import team as T
+from rolemas import train as TR
+from rolemas.config import Config
+from rolemas.sequences import Conversation, Reply, Sample, Template
+from rolemas.tools import StaticTools
 
 DOCS = {"film": "Inception won the Academy Award for Best Visual Effects in 2010.",
         "city": "Christopher Nolan the director of Inception was born in London England.",
@@ -44,8 +45,18 @@ def toks(text, stop=True):
     return tuple(ord(ch) for ch in text) + ((END,) if stop else ())
 
 
-def reply(text, stopped=True):
-    return Generated(text, toks(text, stopped), stopped)
+def text_of(ids):
+    return "".join(chr(t) for t in ids if t != END)
+
+
+class Raw(str):
+    """A reply with its own tokens, or one that was cut before its end."""
+    tokens: Tuple[int, ...]
+
+    def __new__(cls, text, tokens):
+        self = super().__new__(cls, text)
+        self.tokens = tokens
+        return self
 
 
 class Fake:
@@ -53,15 +64,40 @@ class Fake:
     tag = "?"
 
     def __init__(self):
-        self.prompts = []
+        self.prompts = []           # what it had seen each time it wrote a reply
+        self.template = Template(self.render, self.encode)
+
+    def render(self, messages, add_generation_prompt=True):
+        body = "".join("<|{}|>{}\n".format(m["role"], m["content"]) for m in messages)
+        return self.tag + body + ("<|assistant|>" if add_generation_prompt else "")
 
     def chat(self, messages):
-        return self.tag + "".join("<|{}|>{}\n".format(m["role"], m["content"]) for m in messages) + "<|assistant|>"
+        return self.render(messages)
 
-    def generate(self, prompts, max_new, greedy=False):
-        self.prompts += prompts
+    def encode(self, text):
+        return [ord(ch) for ch in text]
+
+    def clip(self, text, n):
+        return text[:n]
+
+    def converse(self, prompts, act, max_new, greedy=False):
         self.asked = (max_new, greedy)
-        return [t if isinstance(t, Generated) else reply(t) for t in (self.answer(p) for p in prompts)]
+        chats = [Conversation(self.encode(p)) for p in prompts]
+        active = list(range(len(chats)))
+        while active:
+            for i in active:
+                ids = chats[i].ids
+                self.prompts.append(text_of(ids))
+                text = self.answer(self.prompts[-1])
+                tokens = text.tokens if isinstance(text, Raw) else toks(text)
+                chats[i].replies.append(Reply(text, len(ids), len(ids) + len(tokens), tokens[-1] == END))
+                ids += tokens
+            messages = act([(i, chats[i]) for i in active])
+            for i, m in zip(active, messages):
+                if m is not None:
+                    chats[i].ids += self.template.closing(chats[i].ids[-1]) + self.template.message(m)
+            active = [i for i, m in zip(active, messages) if m is not None]
+        return chats
 
 
 class FakePlanner(Fake):
@@ -96,10 +132,15 @@ class FakeWorker(Fake):
             return "<open>{}</open>".format(doc)
         return '<report>\nFinding: see the quote.\nEvidence: "{}" [{}]\n</report>'.format(DOCS[doc].rstrip("."), doc)
 
-    def read(self, contexts):
-        self.contexts = contexts
-        return [(0.3 if self.subtask(c) in FINDS else 0.05) if PR.READ_ALONE in c else
-                0.5 if "Page [" in c or "Finding: see the quote." in c else 0.2 for c in contexts]
+    def value(self, c):
+        if PR.READ_ALONE in c:
+            return 0.3 if self.subtask(c) in FINDS else 0.05
+        return 0.5 if "Page [" in c or "Finding: see the quote." in c else 0.2
+
+    def read(self, samples):
+        seen = [[text_of(s.ids[:r.cut] + r.suffix) for r in s.reads] for s in samples]
+        self.contexts = [c for row in seen for c in row]
+        return [[self.value(c) for c in row] for row in seen]
 
 
 class FakeAggregator(Fake):
@@ -117,10 +158,32 @@ class FakeAggregator(Fake):
         return out
 
 
+class Written(NamedTuple):
+    """One reply with what the model had seen before it."""
+    role: str
+    prompt: str
+    completion: str
+    tokens: Tuple[int, ...]
+    advantage: float
+
+
+class Value(NamedTuple):
+    """One reading: what the model sees, and what it is trained to say."""
+    context: str
+    target: float
+
+
+def unpack(samples):
+    """The replies and the readings of the samples, one by one."""
+    written = [Written(s.role, text_of(s.ids[:a]), text_of(s.ids[a:e]), tuple(s.ids[a:e]), adv)
+               for s in samples for a, e, adv in s.replies]
+    return written, [Value(text_of(s.ids[:r.cut] + r.suffix), r.target) for s in samples for r in s.reads]
+
+
 def make_cfg(**kw):
     cfg = Config()
     cfg.update(dict(dict(search_topk=1, worker_tool_calls=2, warmup_updates=0, beta_warmup=0, max_lines=2,
-                         plans_per_question=2), **kw))
+                         plans_per_question=2, max_seq_tokens=100_000, max_shown_tokens=5000), **kw))      # here a token is a letter
     return cfg
 
 
@@ -137,8 +200,8 @@ class World:
     def credit(self, beta=0.0, update=5):
         state = CR.CreditState(self.cfg)
         state.beta.add([[0.0, 1.0]], [[0.0, beta]] if beta else [[0.0, -1.0]])          # history with this slope (0 or 1)
-        out = CR.assign_credit([self.group], self.worker, self.aggregator, self.cfg, state, update, "corpus")
-        return (*out, state)
+        self.samples, info = CR.assign_credit([self.group], self.worker, self.aggregator, self.cfg, state, update)
+        return (*unpack(self.samples), info, state)
 
 
 class TeamTest(unittest.TestCase):
@@ -159,19 +222,18 @@ class TeamTest(unittest.TestCase):
         self.assertEqual((len(w.planner.prompts), len(w.aggregator.prompts)), (2 + 4, 2 + 4))
         self.assertEqual(w.aggregator.asked[1], True)                    # the Aggregator is greedy in training, too
         self.assertEqual(w.planner.asked, (w.cfg.max_new_second_plan, False))
-        self.assertEqual(w.team.worker.tokens, sum(len(s.completion.token_ids) for s in
-                                                   [s for ln in CR.executed_lines([w.group]) for s in ln.block.steps]))
+        self.assertEqual(w.team.worker.tokens, sum(len(toks(s.completion)) for ln in CR.executed_lines([w.group]) for s in ln.block.steps))
 
     def test_what_the_planner_sees_in_the_second_round(self):
         w = World()
-        first, second = w.group[0][0].rounds[0].prompt, w.group[0][0].rounds[1].prompt
+        first, second = w.planner.prompts[0], w.planner.prompts[2]
         self.assertIn("at most two rounds", first)                       # it knows from the start that it may go on
         self.assertTrue(second.startswith(first[:-len("<|assistant|>")]))         # the conversation goes on
         self.assertIn("<|assistant|>" + FIRST[0], second)
         self.assertIn("Report 1 (subtask: Which film won Best Visual Effects in 2010):\nFinding: see the quote.", second)
         self.assertIn("The team's current answer: Paris", second)
         self.assertNotIn("Search results", second)                       # not how the Workers searched
-        other = w.group[1][0].rounds[1].prompt
+        other = w.planner.prompts[4]
         self.assertIn("Report 1 (subtask: Search the question itself): discarded, because it quotes no evidence", other)
         self.assertNotIn("nothing found", other)                         # the text of a discarded report is not shown
 
@@ -189,18 +251,29 @@ class TeamTest(unittest.TestCase):
         w = World(FakePlanner(first=[FIRST[0] + "\n2. Search the question itself"]), n=1)
         r = w.group[0][0]
         for b in r.blocks:
-            for s in b.steps:
-                self.assertEqual(sum(line in s.prompt for line in r.rounds[0].lines + r.rounds[1].lines), 1)
+            self.assertEqual(sum(line in text_of(b.chat.ids) for line in r.rounds[0].lines + r.rounds[1].lines), 1)
         plans = [rd.lines for rd in r.rounds]
-        ctx = T.step_read_contexts(plans[:1], 1, r.rounds[0].blocks[1], w.worker.chat)
+
+        def contexts(sample):
+            return [v.context for v in unpack([sample])[1]]
+        b = r.rounds[0].blocks[1]
+        ctx = contexts(Sample("worker", b.chat.ids, reads=T.step_reads(b, plans[:1], 1, w.worker)))
         self.assertIn("1. Which film won Best Visual Effects in 2010\n2. Search the question itself\nYou are working on line 2.", ctx[0])
-        self.assertEqual(ctx[0], T.start_read_context(QUESTION, plans[:1], 1, w.worker.chat, w.cfg, "corpus"))
-        second = T.start_read_context(QUESTION, plans, 0, w.worker.chat, w.cfg, "corpus")
+        self.assertEqual(ctx[:1], contexts(T.start_sample(QUESTION, plans[:1], 1, w.worker, w.cfg, "corpus")))
+        self.assertEqual((ctx[0].count("Search results:"), ctx[1].count("Search results:")), (0, 1))
+        # what a reading sees is the conversation as the chat template would write it
+        start = PR.worker_start_messages(QUESTION, b.subtask, 2, "corpus")
+        self.assertEqual(ctx[0], w.worker.chat(start + [PR.read_message(plans[:1], 1)]))
+        second, = contexts(T.start_sample(QUESTION, plans, 0, w.worker, w.cfg, "corpus"))
         self.assertIn("first plan for this question was:\n1. Which film", second)
         self.assertIn("second plan:\n1. The film is Inception", second)
         self.assertIn("line 1 of the second plan", second)
         self.assertNotIn("see the quote", second)                        # the reading sees plans, not reports
-        hand = T.handoff_read_context(QUESTION, plans[:1], 0, r.rounds[0].blocks[0], w.worker.chat, w.cfg, "corpus")
+        b = r.rounds[0].blocks[0]
+        hand, = contexts(T.handoff_sample(b, plans[:1], 0, w.worker))
+        start = PR.worker_start_messages(QUESTION, b.subtask, 2, "corpus")
+        self.assertEqual(hand, w.worker.chat(start + [{"role": "assistant", "content": b.steps[-1].completion},
+                                                      PR.read_message(plans[:1], 0)]))
         self.assertIn("Finding: see the quote.", hand)
         self.assertNotIn("Search results:", hand)
 
@@ -234,7 +307,22 @@ class TeamTest(unittest.TestCase):
         b = T.Block("Search")
         T.run_workers([(QUESTION, b)], T.Role(Stubborn()), StaticTools(DOCS), w.cfg, "corpus")
         self.assertEqual([s.kind for s in b.steps], ["search", "search", "report"])
-        self.assertEqual(b.status, E.UNSUPPORTED)
+        self.assertEqual((b.status, b.forced), (E.UNSUPPORTED, "calls"))
+
+        # with many calls left, a Worker still hands in before its conversation gets too long to be trained on
+        cfg = make_cfg(worker_tool_calls=50, max_new_report=40, max_shown_tokens=300, max_seq_tokens=5000)
+        b = T.Block("Search")
+        T.run_workers([(QUESTION, b)], T.Role(Stubborn()), StaticTools(DOCS), cfg, "corpus")
+        self.assertEqual(b.forced, "length")
+        self.assertGreater(b.tool_calls, 3)
+        self.assertLessEqual(len(b.chat.ids), 5000)
+        self.assertGreater(len(b.chat.ids), 5000 - 3 * (40 + 300 + 32))
+        self.assertEqual(text_of(b.chat.ids).count("Hand in your <report> now"), 1)
+        # text without spaces cannot flood the conversation
+        long = StaticTools({"d": "Oscars " + "x" * 9000})
+        b = T.Block("Search")
+        T.run_workers([(QUESTION, b)], T.Role(Stubborn()), long, cfg, "corpus")
+        self.assertNotIn("x" * 301, text_of(b.chat.ids))
 
     def test_parsers(self):
         self.assertEqual(T.parse_plan("<think>hm 1. no</think>\n1) A\n 2.  B  c\nnote\n3. C", 2), ["A", "B c"])
@@ -242,10 +330,6 @@ class TeamTest(unittest.TestCase):
         self.assertIsNone(T.extract_answer("no tag"))
         self.assertEqual(PR.render_plan(["A", "B"]), "1. A\n2. B")
         self.assertEqual(PR.answer_completion(" 3 "), "<answer>3</answer>")
-        self.assertEqual(cut_at_stop([5, 6, 2, 9, 9], [2, 9]), ((5, 6, 2), True))
-        self.assertEqual(cut_at_stop([5, 6, 7], [2, 9]), ((5, 6, 7), False))
-        with self.assertRaises(TypeError):
-            sampled_tokens("plain text has no sampled tokens")
 
     def test_single_round(self):
         w = World(rounds=1, branches=1)
@@ -371,13 +455,18 @@ class CreditTest(unittest.TestCase):
         self.assertAlmostEqual(film.advantages[1], 0.3 + 0.95 * last)
         self.assertAlmostEqual(film.advantages[0], 0.95 * film.advantages[1])
         workers = [s for s in ps if s.role == "worker"]
-        # one sample per step; one target per reading: E_k before each of the 6 Workers, V before each step and after each hand-off
+        # one advantage per step; one target per reading: V before each step and after each hand-off, E_k before each of the 6 Workers
         self.assertEqual((len(workers), len(vs)), (15, 6 + 15 + 6))
-        self.assertAlmostEqual(vs[6 + 3].target, 0.44)                   # the hand-off reading is regressed on the contribution
+        self.assertAlmostEqual(vs[3 + 1].target, 0.44)                   # the hand-off reading is regressed on the contribution
+        # a Worker is one sequence for the model, whatever the number of its steps, and one short one for its hand-off
+        mine = [s for s in w.samples if s.role == "worker"]
+        self.assertEqual([(len(s.replies), len(s.reads)) for s in mine[:4]], [(3, 4), (0, 1), (3, 4), (0, 1)])
+        self.assertIs(mine[0].ids, film.chat.ids)
+        self.assertEqual((info["steps"]["max"], info["steps"]["mean"], info["forced"]), (3, 15 / 6, {"calls": 3, "length": 0}))
         # a second-round step counts half as much as a first-round step (B = 2)
         city = w.group[0][0].rounds[1].blocks[0]
         ratio = lambda s, a: s.advantage / a  # noqa: E731
-        i = next(i for i, s in enumerate(workers) if s.prompt == city.steps[1].prompt)
+        i = next(i for i, s in enumerate(workers) if s.prompt == text_of(city.chat.ids[:city.steps[1].completion.start]))
         self.assertAlmostEqual(ratio(workers[i], city.advantages[1]) / ratio(workers[1], film.advantages[1]), 0.5)
 
     def test_a_fabricated_quote_gets_the_minimum_contribution(self):
@@ -409,12 +498,12 @@ class CreditTest(unittest.TestCase):
         self.assertFalse(any(PR.READ_ALONE in v.context for v in vs))
 
     def test_training_uses_the_sampled_tokens_of_the_right_model(self):
-        cut = reply("1. Search the question itself", stopped=False)
-        odd = Generated(FIRST[0], (7, 8, 9, END), True)                  # the same text, split differently
+        cut = Raw("1. Search the question itself", toks("1. Search the question itself", stop=False))
+        odd = Raw(FIRST[0], (7, 8, 9, END))                              # the same text, split differently
         w = World(FakePlanner(first=[odd, cut], second=["DONE"]))
         ps, vs, info, _ = w.credit()
         planner = [s for s in ps if s.role == "planner"]
-        self.assertEqual([s.tokens for s in planner[:4]], [odd.token_ids, toks("DONE"), toks("DONE"), cut.token_ids])
+        self.assertEqual([s.tokens for s in planner[:4]], [odd.tokens, toks("DONE"), toks("DONE"), cut.tokens])
         self.assertNotIn(END, planner[3].tokens)                         # no end token is invented for the plan that was cut
         self.assertEqual(info["plans_cut"], 1)
         self.assertEqual({(s.role, s.prompt[:2]) for s in ps}, {("planner", "P:"), ("worker", "W:")})
@@ -436,15 +525,15 @@ class UpdateRoutingTest(unittest.TestCase):
             def __init__(self, fails=False):
                 self.fails = fails
 
-            def update(self, samples, values, **kw):
-                self.got = ([s[2] for s in samples], [v[1] for v in values], kw["epochs"])
+            def update(self, samples, **kw):
+                self.got = ([a for s in samples for _, _, a in s.replies], kw["epochs"])
                 if self.fails:
                     raise FloatingPointError("non-finite loss")
                 return {"policy_steps": len(samples)}
-        ps = [CR.PolicySample("p", "t", (1,), a, role) for a, role in ((1.0, "planner"), (2.0, "worker"), (3.0, "worker"))]
+        samples = [Sample(role, [1, 2], [(1, 2, a)]) for a, role in ((1.0, "planner"), (2.0, "worker"), (3.0, "worker"))]
         planner, worker = Model(), Model(fails=True)
-        out = TR.update_models({"planner": planner, "worker": worker}, ps, [CR.ValueSample("c", 0.5)], make_cfg())
-        self.assertEqual((planner.got, worker.got), (([1.0], [], 2), ([2.0, 3.0], [0.5], 2)))
+        out = TR.update_models({"planner": planner, "worker": worker}, samples, make_cfg())
+        self.assertEqual((planner.got, worker.got), (([1.0], 2), ([2.0, 3.0], 2)))
         self.assertEqual(out["planner"], {"policy_steps": 1})          # the other model keeps its update
         self.assertIn("non-finite", out["worker"]["failed"])
 
@@ -452,15 +541,15 @@ class UpdateRoutingTest(unittest.TestCase):
 class InferenceTest(unittest.TestCase):
     def test_prune_in_both_rounds(self):
         class Reader(FakeWorker):
-            def read(self, contexts):
-                return [0.05 if "question itself" in self.subtask(c) else 0.3 for c in contexts]
+            def value(self, c):
+                return 0.05 if "question itself" in self.subtask(c) else 0.3
         planner = FakePlanner(first=[FIRST[0] + "\n2. Search the question itself"], second=["1. Search the question itself\n2. Go on"])
         reader = Reader()
         w = World(planner, n=1, branches=1, greedy=True, on_plan=lambda rs, t: EV.prune(rs, t, reader, make_cfg(), "corpus", 0.1))
         r = w.group[0][0]
         self.assertEqual([[b.pruned for b in rd.blocks] for rd in r.rounds], [[False, True], [True, False]])
         self.assertEqual(r.rounds[0].blocks[1].steps, [])                # the pruned Worker never ran
-        self.assertIn("Report 2 (subtask: Search the question itself): not carried out", r.rounds[1].prompt)
+        self.assertIn("Report 2 (subtask: Search the question itself): not carried out", planner.prompts[1])
         r.rounds.append(T.Round(done=True))
         EV.prune([r], 2, reader, make_cfg(), "corpus", 0.1)              # nothing to prune after DONE
 

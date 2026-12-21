@@ -7,11 +7,11 @@ import os
 import tempfile
 import unittest
 
-from rolepo import data as D
-from rolepo import evidence as E
-from rolepo import judge as J
-from rolepo.config import Config, load_config
-from rolepo.policy_batches import budget_batches
+from rolemas import data as D
+from rolemas import evidence as E
+from rolemas import judge as J
+from rolemas.config import Config, load_config
+from rolemas.policy_batches import budget_batches
 
 SHOWN = ["Christopher Nolan was born on 30 July 1970 in Westminster, London.",
          "Denis Villeneuve (born October 3, 1967) is a Canadian filmmaker."]

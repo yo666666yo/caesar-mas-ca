@@ -9,6 +9,7 @@ from typing import Dict, List, Sequence
 
 from . import data as D
 from . import tools as TL
+from .stats import mean, spread  # noqa: F401 - used by train.py and evaluate.py
 
 
 def derive_seed(*parts) -> int:
@@ -55,8 +56,3 @@ def build_tools(search: str, index: str = "", cache: str = ""):
             raise ValueError("--cache is required with --search tavily")
         return TL.TavilyTools(cache), "web"
     raise ValueError(search)
-
-
-def mean(values: Sequence[float]) -> float:
-    values = list(values)
-    return sum(values) / len(values) if values else 0.0

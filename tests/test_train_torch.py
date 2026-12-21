@@ -3,8 +3,9 @@ Planner and the Workers start from different models and the Aggregator is a froz
 
     python -m unittest tests.test_train_torch -v
 
-The models are far too small to write plans, so generate() returns scripted replies with the tokens these replies have.
-Everything else is real: BM25 search, two rounds, team score, readings, both updates, saving, resuming and evaluation.
+The models are far too small to write plans, so converse() returns scripted replies with the tokens these replies have (the real
+one is tested in test_policy_torch.py). Everything else is real: BM25 search, two rounds, team score, readings, both updates,
+saving, resuming and evaluation.
 Skipped when torch, transformers, bm25s or pyarrow is not installed.
 """
 from __future__ import annotations
@@ -34,6 +35,7 @@ except Exception:  # noqa: BLE001
 PEOPLE = {"nolan": "1970", "villeneuve": "1967", "gerwig": "1983", "kurosawa": "1910", "varda": "1928", "leone": "1929"}
 DOCS = [("d{}".format(i), "{0} was born in {1} and {0} directed many films".format(n, y))
         for i, (n, y) in enumerate(PEOPLE.items())]
+TAGS = ["<search>nolan</search>", "<search>gerwig</search>", "<open>d0</open>"]
 SPECIALS = ["<pad>", "<|im_end|>", "<unk>", "<|box_start|>", "<|box_end|>", "<|system|>", "<|user|>", "<|assistant|>"]
 
 
@@ -44,12 +46,12 @@ def tiny_qwen(directory: str, seed: int) -> None:
     from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 
     words = sorted({w for _, t in DOCS for w in t.split()} | set("1. 2. 3. 4. find birth year of search films by DONE (uses report 1)".split())
-                   | {"<answer>{}</answer>".format(y) for y in PEOPLE.values()} | {"<report>", "</report>", "Evidence:"})
+                   | {"<answer>{}</answer>".format(y) for y in PEOPLE.values()} | {"<report>", "</report>", "Evidence:", *TAGS})
     tk = Tokenizer(WordLevel({w: i for i, w in enumerate(SPECIALS + words)}, unk_token="<unk>"))
     tk.pre_tokenizer = WhitespaceSplit()
     tok = PreTrainedTokenizerFast(tokenizer_object=tk, pad_token="<pad>", eos_token="<|im_end|>", unk_token="<unk>",
                                   additional_special_tokens=SPECIALS[3:])
-    tok.chat_template = ("{% for m in messages %}<|{{ m['role'] }}|> {{ m['content'] }} {% endfor %}"
+    tok.chat_template = ("{% for m in messages %}<|{{ m['role'] }}|> {{ m['content'] }} <|im_end|> {% endfor %}"
                          "{% if add_generation_prompt %}<|assistant|>{% endif %}")
     tok.save_pretrained(directory)
     torch.manual_seed(seed)
@@ -58,38 +60,50 @@ def tiny_qwen(directory: str, seed: int) -> None:
                                  tie_word_embeddings=True)).save_pretrained(directory)
 
 
-def scripted(policy, prompts, max_new, greedy=False):
-    """Replies in the format the prompts ask for; what a plan says depends only on torch's seed."""
-    from rolepo.generation import Generated
+def reply(p, greedy):
+    """A reply in the format the conversation p asks for; what a plan says depends only on torch's seed."""
+    if "You lead a research team" in p:
+        names = [n for n in PEOPLE if n in re.search(r"Question:\s*([^<]*)", p).group(1)]
+        pool = ["find birth year of {}".format(n) for n in names] + ["search films by {}".format(names[0])]
+        order = [0, 1, 2] if greedy else torch.randperm(3).tolist()
+        if "The first round is over." in p:             # DONE, or one more look that continues report 1
+            return "1. {} (uses report 1)".format(pool[order[0]]) if greedy or torch.rand(1) < 0.7 else "DONE"
+        lines = [pool[i] for i in order][:2 if greedy else int(torch.randint(1, 4, (1,)))]
+        return "\n".join("{}. {}".format(i + 1, s) for i, s in enumerate(lines))
+    if "You write the team's final answer" in p:
+        return "<answer>1970</answer>"
+    calls = p.count("Search results:")
+    if calls == 0 or not greedy and calls < 4 and torch.rand(1) < 0.5:          # one search or several
+        return "<search>{}</search>".format(re.search(r"Your subtask:\n(.*)", p).group(1).split("<|")[0].strip())
+    docid, passage = re.search(r"Search results:\n\[(\w+)\][^\n]*\n([^\n]+)", p).groups()
+    return '<report>\nFinding: see the quote.\nEvidence: "{}" [{}]\n</report>'.format(" ".join(passage.split()[:5]), docid)
 
-    out = []
-    for p in prompts:
-        if "You lead a research team" in p:
-            names = [n for n in PEOPLE if n in re.search(r"Question:\s*([^<]*)", p).group(1)]
-            pool = ["find birth year of {}".format(n) for n in names] + ["search films by {}".format(names[0])]
-            order = [0, 1, 2] if greedy else torch.randperm(3).tolist()
-            if "The first round is over." in p:             # DONE, or one more look that continues report 1
-                text = "1. {} (uses report 1)".format(pool[order[0]]) if greedy or torch.rand(1) < 0.7 else "DONE"
-            else:
-                lines = [pool[i] for i in order][:2 if greedy else int(torch.randint(1, 4, (1,)))]
-                text = "\n".join("{}. {}".format(i + 1, s) for i, s in enumerate(lines))
-        elif "You write the team's final answer" in p:
-            text = "<answer>1970</answer>"
-        elif "Search results:" not in p:
-            text = "<search>{}</search>".format(re.search(r"Your subtask:\n(.*)", p).group(1).split("<|")[0].strip())
-        else:
-            docid, passage = re.search(r"Search results:\n\[(\w+)\][^\n]*\n([^\n]+)", p).groups()
-            text = '<report>\nFinding: see the quote.\nEvidence: "{}" [{}]\n</report>'.format(
-                " ".join(passage.split()[:5]), docid)
-        out.append(Generated(text, policy.completion_ids(text), True))
-    return out
+
+def scripted(policy, prompts, act, max_new, greedy=False):
+    from rolemas.sequences import Conversation, Reply
+
+    chats, seen = [Conversation(policy.encode(p)) for p in prompts], list(prompts)
+    active = list(range(len(chats)))
+    while active:
+        for i in active:
+            text, ids = reply(seen[i], greedy), chats[i].ids
+            tokens = policy.completion_ids(text)
+            chats[i].replies.append(Reply(text, len(ids), len(ids) + len(tokens), True))
+            ids += tokens
+        messages = act([(i, chats[i]) for i in active])
+        for i, m in zip(active, messages):
+            if m is not None:
+                chats[i].ids += policy.template.closing(chats[i].ids[-1]) + policy.template.message(m)
+                seen[i] += m
+        active = [i for i, m in zip(active, messages) if m is not None]
+    return chats
 
 
 @unittest.skipUnless(HAVE, "torch / transformers / bm25s / pyarrow not installed")
 class TrainTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from rolepo.tools import build_bm25
+        from rolemas.tools import build_bm25
 
         cls.tmp = tempfile.TemporaryDirectory()
         d = cls.d = Path(cls.tmp.name)
@@ -110,17 +124,17 @@ class TrainTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def run_main(self, module, *args):
-        from rolepo.policy import Policy
+    def run_main(self, module, *args, real=False):
+        from rolemas.policy import Policy
 
         out = io.StringIO()
-        with patch.object(Policy, "generate", scripted), patch.object(sys, "argv", [module.__name__, *args]), \
-                contextlib.redirect_stdout(out):
+        with patch.object(Policy, "converse", Policy.converse if real else scripted), \
+                patch.object(sys, "argv", [module.__name__, *args]), contextlib.redirect_stdout(out):
             module.main()
         return out.getvalue()
 
-    def train(self, out, *more, updates=3):
-        from rolepo import train
+    def train(self, out, *more, updates=3, real=False):
+        from rolemas import train
 
         args = ["--worker-model", str(self.d / "base"), "--out", str(self.d / out), "--seed", "1", "--device", "cpu",
                 "--train-kind", "jsonl", "--train-data", str(self.d / "train.jsonl"), "--dev-data", str(self.d / "dev.jsonl"),
@@ -129,7 +143,7 @@ class TrainTest(unittest.TestCase):
                         beta_warmup=1, drift_min_count=4, save_every=1, gen_tokens=20000, lr=1e-3)
         for k, v in settings.items():
             args += ["--set", "{}={}".format(k, v)]
-        return self.run_main(train, *args, *more)
+        return self.run_main(train, *args, *more, real=real)
 
     def weights(self, *parts):
         from safetensors.torch import load_file
@@ -143,7 +157,7 @@ class TrainTest(unittest.TestCase):
         return [json.loads(l) for l in (self.d / out / "log.jsonl").read_text().splitlines()]
 
     def test_two_rounds_resume_and_evaluation(self):
-        from rolepo import credit, evaluate
+        from rolemas import credit, evaluate
 
         two = ["--planner-model", str(self.d / "wideseek")]
         self.train("full", *two)
@@ -157,6 +171,10 @@ class TrainTest(unittest.TestCase):
             self.assertEqual(r["update_info"]["planner"]["policy_steps"] > 0, True)
             self.assertEqual(r["update_info"]["planner"]["value_rows"], 0)        # the readings belong to the Workers
             self.assertGreater(r["update_info"]["worker"]["value_rows"], 0)
+            # a Worker is one sequence plus a short one for its hand-off, however many steps it took
+            self.assertEqual(r["update_info"]["worker"]["sequences"], 2 * r["workers_run"])
+            self.assertEqual(r["update_info"]["worker"]["skipped"], 0)
+            self.assertGreater(r["credit"]["steps"]["max"], 2)
             self.assertEqual((r["credit"]["planner_samples"], r["credit"]["second_round"]["malformed"]), (2 * (3 + 3 * 2), 0.0))
             self.assertTrue(all(r["gen_tokens"][role] > 0 for role in ("planner", "worker", "aggregator")))
         self.assertGreater(max(r["credit"]["second_round"]["uses"] for r in rows), 0)
@@ -199,8 +217,47 @@ class TrainTest(unittest.TestCase):
             self.assertEqual(r["greedy_second_round"], {"sent_out": 1.0, "malformed": 0.0, "wrong_to_right": 0, "right_to_wrong": 0})
             self.assertEqual(r["greedy_first_round_accuracy"], r["greedy_accuracy"])
 
+    def test_the_whole_loop_with_real_generation(self):
+        # nothing is scripted; the tiny models are only pushed towards tool calls, equally when they write and when they train
+        from rolemas import credit
+        from rolemas.policy import Policy
+
+        real, assign, seen = Policy._sampling_logits, credit.assign_credit, []
+
+        def pushed(policy, h):
+            logits = real(policy, h)
+            push = torch.zeros(logits.shape[-1])
+            for word, by in ((TAGS[0], 8.0), (TAGS[1], 7.0), (TAGS[2], 7.0), ("1.", 4.0), ("<|im_end|>", 6.0)):
+                push[policy.encode(word)[0]] = by
+            return logits + push
+
+        def watched(groups, worker, *args):
+            samples, info = assign(groups, worker, *args)
+            seen.append((worker, [s for s in samples if s.role == "worker" and s.replies]))
+            return samples, info
+        with patch.object(Policy, "_sampling_logits", pushed), patch.object(credit, "assign_credit", watched):
+            out = self.train("real", "--planner-model", str(self.d / "wideseek"), "--set", "worker_tool_calls=9", "--set", "max_new_report=8",
+                             "--set", "max_shown_tokens=60", "--set", "max_seq_tokens=1000", "--set", "gen_tokens=3000",
+                             "--set", "top_k=12", updates=2, real=True)
+            for worker, samples in seen[-1:]:           # what was sampled can be sampled again, reply by reply
+                for s in samples[:6]:
+                    for a, e, _ in s.replies:
+                        logp = worker._score([(s.ids[:a], s.ids[a:e])], worker._sampling_logprobs)[0]
+                        self.assertGreater(logp, -1e3)
+        for row in self.log("real"):
+            c, w = row["credit"], row["update_info"]["worker"]
+            self.assertEqual(c["steps"]["max"], 10)
+            self.assertGreater(c["forced"]["calls"], 0)
+            self.assertLessEqual(c["tokens"]["max"], 1000)
+            self.assertEqual((w["skipped"], w["sequences"]), (0, 2 * row["workers_run"]))
+            self.assertEqual(w["policy_steps"], c["worker_samples"])
+            self.assertEqual(w["value_rows"], c["value_samples"])
+            self.assertLess(w["support_added"], 0.02 * w["policy_tokens"])        # the tokens are where the update looks for them
+            self.assertTrue(abs(w["approx_kl"]) < 1.0)
+        self.assertIn("steps on average", out)
+
     def test_the_score_comes_from_the_frozen_aggregator(self):
-        from rolepo.policy import Policy
+        from rolemas.policy import Policy
 
         with patch.object(Policy, "update", autospec=True, side_effect=Policy.update) as update:
             self.train("same", "--planner-model", str(self.d / "wideseek"), updates=2)

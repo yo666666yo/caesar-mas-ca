@@ -7,15 +7,15 @@
 The teams of the main table (scripts/run_eval.sh runs all of them, with the same two rounds, prompts and limits):
     Qwen3-4B    planner Qwen3-4B              workers Qwen3-4B
     WideSeek    planner WideSeek-R1-4b        workers Qwen3-4B            where our training starts
-    RolePO      planner final_model/planner   workers final_model/worker  the same team after our training
+    RoleMAS      planner final_model/planner   workers final_model/worker  the same team after our training
 
     # GAIA validation, questions without attachments, live web search (Tavily), DeepSeek judge
-    python -m rolepo.evaluate --bench gaia --data <gaia metadata.parquet> \
+    python -m rolemas.evaluate --bench gaia --data <gaia metadata.parquet> \
         --planner-model <planner> --worker-model <workers> --aggregator-model <Qwen3-4B-Instruct-2507> \
         --search tavily --cache <shared cache dir> --judge deepseek --out results/gaia_<name>
 
     # BrowseComp, 300 questions fixed by seed (rows saved in data/browsecomp_eval300_seed2027.json)
-    python -m rolepo.evaluate --bench browsecomp --data <browse_comp_test_set.csv> \
+    python -m rolemas.evaluate --bench browsecomp --data <browse_comp_test_set.csv> \
         --exclude-train <browsecomp-plus dir> --planner-model <planner> --worker-model <workers> \
         --aggregator-model <Qwen3-4B-Instruct-2507> \
         --search tavily --cache <shared cache dir> --judge deepseek --out results/bc_<name>
@@ -26,7 +26,7 @@ Modes
                        step budget, each Worker sent after the original question; after DONE nobody is sent.
                        Accuracy(decompose) - accuracy(control) is the decomposition gain reported in the paper.
     --prune-threshold  drop a subtask before execution when the Worker model's start reading is below the
-                       threshold (needs a RolePO-trained Worker model, whose readings are trained).
+                       threshold (needs a RoleMAS-trained Worker model, whose readings are trained).
 
 Keys are read from the environment (TAVILY_API_KEY, DEEPSEEK_API_KEY); they are never arguments.
 Decoding is greedy; --samples n adds n sampled runs per question (avg@n, pass@n). The answer after the first round is graded
@@ -45,7 +45,7 @@ from . import evidence as E
 from . import judge as J
 from . import team as T
 from .config import load_config
-from .runtime import build_tools, derive_seed, mean
+from .runtime import build_tools, derive_seed, mean, spread
 
 
 def load_bench(args):
@@ -67,14 +67,14 @@ def load_bench(args):
 def prune(rollouts, t, worker, cfg, source, threshold):
     """Drop a line of round t before execution when its start reading is below the threshold. The start reading sees the
     question, the plans and the line, and needs no search. The best line of a plan is always kept."""
-    jobs, contexts = [], []
+    jobs, samples = [], []
     for r in rollouts:
         plans = [rd.lines for rd in r.rounds[:t + 1]]
         for k, b in enumerate(r.rounds[t].blocks):
             jobs.append(b)
-            contexts.append(T.start_read_context(r.question, plans, k, worker.chat, cfg, source))
-    for b, v in zip(jobs, worker.read(contexts) if contexts else []):
-        b.readings = [float(v)]
+            samples.append(T.start_sample(r.question, plans, k, worker, cfg, source))
+    for b, values in zip(jobs, worker.read(samples)):
+        b.readings = values
     for r in rollouts:
         blocks = r.rounds[t].blocks
         best = max(range(len(blocks)), key=lambda k: blocks[k].readings[0], default=None)
@@ -149,6 +149,7 @@ def main():
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     from .policy import Policy
 
     cfg = load_config(args.config or None, args.set)
@@ -226,6 +227,9 @@ def main():
             "workers_run_per_question": len(executed) / max(1, len(rollouts)),
             "workers_pruned_share": 1.0 - len(executed) / max(1, len(blocks)),
             "tool_calls_per_question": sum(b.tool_calls for b in executed) / max(1, len(rollouts)),
+            "steps_per_worker": spread([len(b.steps) for b in executed]),
+            "tokens_per_worker": spread([len(b.chat.ids) for b in executed]),
+            "forced_reports": {why: sum(b.forced == why for b in executed) for why in ("calls", "length")},
             "planner_tokens_per_question": team.planner.tokens / max(1, len(rollouts)),
             "worker_tokens_per_question": team.worker.tokens / max(1, len(rollouts)),
             "aggregator_tokens_per_question": team.aggregator.tokens / max(1, len(rollouts)),

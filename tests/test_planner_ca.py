@@ -5,7 +5,7 @@ import math
 import random
 import unittest
 
-from rolepo import planner_ca as PC
+from rolemas import planner_ca as PC
 
 
 class ScoreTest(unittest.TestCase):
