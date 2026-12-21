@@ -1,14 +1,17 @@
-"""One training run of RoleMAS: full-parameter updates of the Planner and of the Workers; the Aggregator is frozen.
+"""One training run of RoleMAS: updates of the Planner (LoRA) and of the Workers (all parameters); the Aggregator is frozen.
 
-    python -m rolemas.train --planner-model <WideSeek-R1-4b> --worker-model <Qwen3-4B-Instruct-2507> \
-        --out runs/rolemas_s1 --seed 1 \
-        --train-kind bcp --train-data <browsecomp-plus dir> --search bm25 --index <bm25 index> --offload
+    python -m rolemas.train --planner-model <SearchSwarm-30B-A3B> --worker-model <Qwen3-4B-Instruct-2507> \
+        --out runs/rolemas_s1 --seed 1 --offload --take-turns \
+        --train-kind bcp --train-data <browsecomp-plus dir> --search bm25 --index <bm25 index>
 
-Three models. The Planner continues from WideSeek-R1-4b and the Workers from Qwen3-4B-Instruct-2507; both are trained. The
+Three models. The Planner continues from SearchSwarm-30B-A3B and the Workers from Qwen3-4B-Instruct-2507; both are trained. The
 Aggregator is a second copy of Qwen3-4B-Instruct-2507 (--aggregator-model, default: where the Workers start from) that is
-never updated. So the team before training is exactly the WideSeek-R1-4b row of the main table, and every team of the table
+never updated. So the team before training is exactly the SearchSwarm-30B-A3B row of the main table, and every team of the table
 is answered and scored by the same Aggregator. Planner samples update the Planner model; Worker samples and the regression
 of the readings update the Worker model.
+
+One GPU with 80 GB is enough with --take-turns: either the Planner is on it or the Workers and the Aggregator are. With a second
+one, --planner-device cuda:1 saves the moving.
 
 Per update: P questions; for each the team starts G times and works for up to cfg.rounds rounds, until the Planner writes DONE;
 on its way every trajectory may be split in two (sampling, rolemas/team.py). Then, with forward passes only
@@ -17,7 +20,8 @@ own, the readings, the step-level Worker credit, and the credit of every decisio
 reply of the Planner and every Worker step, plus the regression of the readings. After the first update the run prints how many
 rounds the team worked, how many steps the Workers took, how long the conversations are, and how long the rest will take.
 
-Output: <out>/final_model/planner and <out>/final_model/worker. The Aggregator is not saved: it is the released model.
+Output: <out>/final_model/worker, a model, and <out>/final_model/planner, the LoRA matrices and the place of the released model
+they belong to. The Aggregator is not saved: it is the released model.
 
 Resume: the full state (both models, fp32 master weights, optimisers, beta history, drift check) is written every
 `save_every` updates to <out>/state and a restart of the same command continues from it. A non-finite loss or
@@ -109,7 +113,7 @@ def describe_update(info, rec, left):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--planner-model", required=True, help="where the Planner starts from (WideSeek-R1-4b)")
+    ap.add_argument("--planner-model", required=True, help="where the Planner starts from (SearchSwarm-30B-A3B)")
     ap.add_argument("--worker-model", required=True, help="where the Workers start from (Qwen3-4B-Instruct-2507)")
     ap.add_argument("--aggregator-model", default="", help="the frozen Aggregator (default: the --worker-model checkpoint)")
     ap.add_argument("--out", required=True)
@@ -123,7 +127,10 @@ def main():
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override one setting")
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--device", default="cuda")
-    ap.add_argument("--offload", action="store_true", help="keep fp32 master weights and AdamW state on the CPU")
+    ap.add_argument("--offload", action="store_true", help="keep fp32 master weights and AdamW state of the Workers on the CPU")
+    ap.add_argument("--planner-device", default="", help="a second GPU for the Planner, e.g. cuda:1 (default: --device)")
+    ap.add_argument("--take-turns", action="store_true",
+                    help="one GPU: the Planner waits in CPU memory while the others are working, and they while it writes or is trained")
     ap.add_argument("--train-limit", type=int, default=0, help="smoke runs: use only the first n training questions")
     ap.add_argument("--no-dev", action="store_true")
     args = ap.parse_args()
@@ -132,7 +139,7 @@ def main():
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")     # the cache changes its size all the time
     import torch
 
-    from .policy import Policy
+    from .policy import Policy, Turns
 
     cfg = load_config(args.config or None, args.set)
     if args.seed is not None:
@@ -156,15 +163,20 @@ def main():
     dev_rows = dev_rows[:cfg.dev_questions]
     tools, source = build_tools(args.search, args.index, args.cache)
 
-    def load_policy(path, trainable=True):
+    def load_policy(path, **how):
         # thinking stays off for every model, in training and in the evaluation of every team
-        return Policy(path, lr=cfg.lr, seed=cfg.seed, device=args.device, offload=args.offload, trainable=trainable,
-                      weight_decay=cfg.weight_decay, train_tokens=cfg.train_tokens, gen_tokens=cfg.gen_tokens,
-                      readout_plus=cfg.readout_plus, readout_minus=cfg.readout_minus,
-                      readout_scale=cfg.readout_scale, temperature=cfg.temperature, top_k=cfg.top_k)
+        return Policy(path, seed=cfg.seed, offload=args.offload, weight_decay=cfg.weight_decay, train_tokens=cfg.train_tokens,
+                      readout_plus=cfg.readout_plus, readout_minus=cfg.readout_minus, on_cpu=args.take_turns,
+                      readout_scale=cfg.readout_scale, temperature=cfg.temperature, top_k=cfg.top_k,
+                      **dict(dict(lr=cfg.lr, device=args.device, gen_tokens=cfg.gen_tokens), **how))
 
-    models = {"planner": load_policy(args.planner_model), "worker": load_policy(args.worker_model)}
+    lora = dict(lr=cfg.planner_lr, lora_rank=cfg.lora_rank, lora_alpha=cfg.lora_alpha) if cfg.lora_rank else {}
+    models = {"planner": load_policy(args.planner_model, device=args.planner_device or args.device,
+                                     gen_tokens=cfg.planner_gen_tokens, **lora),
+              "worker": load_policy(args.worker_model)}
     aggregator = load_policy(args.aggregator_model, trainable=False)
+    if args.take_turns:
+        Turns([models["planner"]], [models["worker"], aggregator])
     team = T.Team(T.Role(models["planner"]), T.Role(models["worker"]), T.Role(aggregator))
     state = CR.CreditState(cfg)
 
@@ -241,7 +253,7 @@ def main():
                "tool_calls_mean": mean(b.tool_calls for b in workers),
                "sec_generate": round(t_gen, 1), "sec_credit": round(t_credit, 1),
                "sec_update": round(time.time() - t2, 1), "sec_total": round(time.time() - t0, 1),
-               "max_mem_gb": round(torch.cuda.max_memory_allocated() / 2 ** 30, 1) if torch.cuda.is_available() else 0}
+               "max_mem_gb": round(max([torch.cuda.max_memory_allocated(d) for d in range(torch.cuda.device_count())] or [0]) / 2 ** 30, 1)}
         append_json(out / "log.jsonl", rec)
         print("[u{}] S={:.3f} (first round {:.3f}) acc={:.3f} beta={:.2f} rounds={:.1f} gen={:.0f}s credit={:.0f}s total={:.0f}s".format(
             u, info["score_mean"], info["first_score_mean"], rec["accuracy_rule_sampled"], info["beta"],

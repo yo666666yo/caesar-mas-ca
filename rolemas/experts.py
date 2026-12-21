@@ -1,28 +1,38 @@
-"""Mixture-of-experts layers that are quick for few tokens. Only for SearchSwarm-30B-A3B (Qwen3-MoE) as a Planner.
+"""Mixture-of-experts layers of the Planner, SearchSwarm-30B-A3B (Qwen3-MoE), that are quick for few tokens.
 
 The library sends the tokens of a layer to its 128 experts one expert after the other. In 48 layers these are about 6,000 separate
 steps per forward pass, and while plans are being written every pass has just one token per conversation. Here the weights of the
 experts are stacked, and all experts work at once as long as there are few tokens. Same result (tests/test_policy_torch.py).
+The stacked weights are never trained themselves; lora.py adds small matrices next to them.
 """
 from __future__ import annotations
 
 import torch
 
 FEW = 1024          # tokens of a forward pass up to which all experts work at once
+PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 
 
 class Experts(torch.nn.Module):
-    """Takes the place of one Qwen3MoeSparseMoeBlock; inference only."""
+    """Takes the place of one Qwen3MoeSparseMoeBlock."""
 
     def __init__(self, block):
         super().__init__()
         self.gate, self.top_k, self.normalise, self.act = block.gate, block.top_k, block.norm_topk_prob, block.experts[0].act_fn
-        for name in ("gate_proj", "up_proj", "down_proj"):              # experts x in x out
+        self.scale = 0.0                # of the matrices of lora.py; 0: there are none
+        for name in PROJECTIONS:                                        # experts x in x out
             stacked = torch.stack([getattr(e, name).weight.data.T for e in block.experts])
             setattr(self, name, torch.nn.Parameter(stacked, requires_grad=False))
 
+    def _project(self, name, x, which):
+        out = x @ getattr(self, name)[which]
+        if self.scale:
+            a, b = (getattr(self, name + end)[which].to(x.dtype) for end in ("_A", "_B"))
+            out = out + (x @ a) @ b * self.scale
+        return out
+
     def _work(self, x, which):
-        return (self.act(x @ self.gate_proj[which]) * (x @ self.up_proj[which])) @ self.down_proj[which]
+        return self._project("down_proj", self.act(self._project("gate_proj", x, which)) * self._project("up_proj", x, which), which)
 
     def forward(self, hidden):
         x = hidden.reshape(-1, hidden.shape[-1])

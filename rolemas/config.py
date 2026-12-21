@@ -37,7 +37,11 @@ class Config:
     train_workers: int = 512       # Worker conversations trained on per update, drawn at random when more were run
     updates: int = 90
     # ---- optimisation ----------------------------------------------------------------------------------------
-    lr: float = 1e-6
+    lr: float = 1e-6               # of the Workers, all parameters
+    planner_lr: float = 1e-5       # of the Planner, LoRA
+    lora_rank: int = 16            # of the Planner's small matrices; in mixture-of-experts layers divided by the 8 experts of a token.
+                                   # 0: train all parameters of the Planner, too (only for a small Planner)
+    lora_alpha: float = 32.0
     weight_decay: float = 0.0
     max_grad_norm: float = 1.0
     ppo_epochs: int = 2            # optimiser steps per batch; the clip is active from the second one
@@ -46,6 +50,7 @@ class Config:
     train_tokens: int = 16384      # token budget of one training micro-batch (padded length x rows); longer ones go alone
     gen_tokens: int = 200000       # tokens x rows held in the KV cache during generation (0.15 MB each for a 4B model), and
                                    # the token budget of one scoring batch
+    planner_gen_tokens: int = 100000  # the same for the Planner (0.1 MB each for SearchSwarm-30B-A3B)
     # ---- reading (two reserved tokens, SAPO style) -----------------------------------------------------------
     readout_plus: str = "<|box_start|>"
     readout_minus: str = "<|box_end|>"

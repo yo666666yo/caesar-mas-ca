@@ -199,13 +199,15 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--planner-device", default="", help="a second GPU for a large Planner, e.g. cuda:1 (default: --device)")
-    ap.add_argument("--planner-parked", action="store_true",
-                    help="a large Planner on one GPU: it waits in CPU memory while the Workers are working")
+    ap.add_argument("--take-turns", action="store_true",
+                    help="a large Planner on one GPU: it waits in CPU memory while the others are working, and they while it writes")
+    ap.add_argument("--planner-base", default="", help="where the released model is that a trained Planner belongs to (default: the "
+                                                       "place it had in the training)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    from .policy import Policy
+    from .policy import Policy, Turns
 
     cfg = load_config(args.config or None, args.set)
     if args.prune_threshold is not None:
@@ -227,19 +229,26 @@ def main():
 
     loaded = {}
 
-    def load(path, thinking=False, device=args.device, parked=False):   # roles played by the same checkpoint share one copy
-        key = path, thinking, device, parked
+    def load(path, planner=False):                      # roles that are played by the same checkpoint share one copy
+        device, thinking = args.device, planner and args.planner_thinking
+        if planner and args.planner_device:
+            device = args.planner_device
+        key = os.path.abspath(path), device, thinking
         if key not in loaded:
-            loaded[key] = Policy(path, device=device, trainable=False, parked=parked,
-                                 gen_tokens=cfg.gen_tokens // 2 if parked else cfg.gen_tokens,
+            large = planner and args.planner_model not in (args.worker_model, args.aggregator_model)
+            loaded[key] = Policy(path, device=device, trainable=False, base=args.planner_base if planner else "",
+                                 gen_tokens=cfg.planner_gen_tokens if large else cfg.gen_tokens, on_cpu=args.take_turns,
                                  readout_plus=cfg.readout_plus, readout_minus=cfg.readout_minus,
                                  readout_scale=cfg.readout_scale, temperature=cfg.temperature, top_k=cfg.top_k,
                                  enable_thinking=thinking)
         return loaded[key]
 
+    planner, worker, aggregator = load(args.planner_model, planner=True), load(args.worker_model), load(args.aggregator_model)
+    if args.take_turns:
+        Turns([planner], [worker, aggregator])
+
     def make_team():
-        planner = load(args.planner_model, args.planner_thinking, args.planner_device or args.device, args.planner_parked)
-        return T.Team(T.Role(planner, args.planner_max_new), T.Role(load(args.worker_model)), T.Role(load(args.aggregator_model)))
+        return T.Team(T.Role(planner, args.planner_max_new), T.Role(worker), T.Role(aggregator))
 
     match = J.gaia_match if args.bench == "gaia" else J.rule_match
     result = {"bench": args.bench, "mode": args.mode, "planner_model": args.planner_model,

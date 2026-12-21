@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import math
 import os
 import random
@@ -189,13 +190,111 @@ class PolicyTest(unittest.TestCase):
                     with patch.object(experts, "FEW", few):
                         self.assertTrue(torch.allclose(p.model(ids).logits, want, atol=1e-5))
 
-    def test_a_parked_model_writes_the_same(self):
-        prompts = ["find the year", "how many years apart were nolan and villeneuve"]
-        want, got = [[c.ids for c in self.write(p, self.ask(p, *prompts), 6, greedy=True)]
-                     for p in (self.policy(trainable=False), self.policy(trainable=False, parked=True))]
-        self.assertEqual(got, want)
-        with self.assertRaises(AssertionError):
-            self.policy(trainable=True, parked=True)
+    # ---- LoRA and taking turns (the 30B Planner) ---------------------------------------------------------------------------
+    def lesson(self, p, *credits):
+        """Samples in which the Planner writes a plan in each of two rounds."""
+        out = []
+        for n, credit in enumerate(credits):
+            chat = Conversation(p.encode(self.ask(p, "find the year " + WORDS[n])[0]))
+            replies = []
+            for text in (("search nolan born", "plan line two"), ("how many years apart", "answer 1967 and"))[n % 2]:
+                start = len(chat.ids)
+                chat.ids += p.completion_ids(text)
+                replies.append((start, len(chat.ids), credit))
+                chat.ids += p.encode(" <|user|> results <|assistant|>")
+            out.append(Sample("planner", chat.ids, replies, []))
+        return out
+
+    def likelihood(self, p, sample):
+        return [p._score([(sample.ids[:a], sample.ids[a:e])], p._sampling_logprobs)[0] for a, e, _ in sample.replies]
+
+    def test_lora_trains_only_its_own_matrices(self):
+        from transformers import AutoModelForCausalLM
+
+        for experts in (False, True):
+            with self.subTest(experts=experts), tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as saved:
+                tiny_model(d, experts=experts)
+                released = AutoModelForCausalLM.from_pretrained(d).eval()
+                make = lambda path=d, **kw: self.Policy(path, device="cpu", top_k=0, lr=1e-2, lora_rank=4, lora_alpha=8, **kw)  # noqa: E731
+                p = make()
+                ids = torch.randint(3, len(SPECIALS) + len(WORDS), (2, 9))
+                with torch.no_grad():
+                    self.assertTrue(torch.allclose(p.model(ids).logits, released(ids).logits, atol=1e-5))       # nothing is added yet
+                self.assertFalse(any(w.requires_grad for w in p.weights))
+                if experts:                         # each of the 4 experts has a pair of rank 4 / 2, as a token goes through 2 of them
+                    self.assertEqual([tuple(p.lora["model.layers.1.mlp.down_proj" + e].shape) for e in ("_A", "_B")], [(4, 32, 2), (4, 2, 32)])
+                weights = [w.clone() for w in p.weights]
+                good, bad = self.lesson(p, 1.0, -1.0)
+                before = [self.likelihood(p, s) for s in (good, bad)]
+                stats = p.update([good, bad], epochs=2)
+                after = [self.likelihood(p, s) for s in (good, bad)]
+                self.assertGreater(stats["grad_norm"], 0)
+                self.assertTrue(all(b > a for a, b in zip(before[0], after[0])) and sum(after[1]) < sum(before[1]))
+                self.assertTrue(all(torch.equal(a, b) for a, b in zip(weights, p.weights)))
+                self.assertTrue(all(q.abs().sum() > 0 for n, q in p.lora.items() if n.endswith("B") and "self_attn" in n))
+                # only the matrices are saved; a copy for the evaluation and one that goes on training compute the same
+                p.save(saved, with_master=True)
+                self.assertFalse(any(f.startswith("model") for f in os.listdir(saved)))
+                copy, on = make(saved, trainable=False), make()
+                on.load(saved)
+                self.assertEqual([self.likelihood(copy, s) for s in (good, bad)], after)
+                for q in (p, on):
+                    q.update([good, bad], epochs=1)
+                self.assertTrue(all(torch.equal(p.lora[n], on.lora[n]) for n in p.lora))
+                with tempfile.TemporaryDirectory() as elsewhere:            # the released model may have moved
+                    tiny_model(elsewhere, experts=experts)
+                    with open(os.path.join(saved, "lora.json")) as f:
+                        info = json.load(f)
+                    with open(os.path.join(saved, "lora.json"), "w") as f:
+                        json.dump(dict(info, base="/not/there/any/more"), f)
+                    self.assertEqual([self.likelihood(make(saved, trainable=False, base=elsewhere), s) for s in (good, bad)], after)
+
+    def test_few_and_many_tokens_give_the_experts_the_same_gradient(self):
+        from rolemas import experts
+
+        with tempfile.TemporaryDirectory() as d:
+            tiny_model(d, experts=True)
+            got = []
+            for few in (1024, 0):
+                p = self.Policy(d, device="cpu", top_k=0, lr=1e-2, lora_rank=4)
+                with torch.no_grad():
+                    for q in p.lora.values():
+                        q.add_(0.01)
+                with patch.object(experts, "FEW", few), patch.object(p, "_step", lambda norm: 0.0):
+                    p.update(self.lesson(p, 1.0, -0.5), epochs=1)
+                got.append({n: q.grad.clone() for n, q in p.lora.items() if q.grad is not None})
+            self.assertEqual(got[0].keys(), got[1].keys())
+            self.assertGreater(sum("mlp" in n for n in got[0]), 0)
+            for n in got[0]:
+                self.assertTrue(torch.allclose(got[0][n], got[1][n], atol=1e-6), n)
+
+    def test_models_that_take_turns_learn_the_same(self):
+        from rolemas.policy import Turns
+
+        with tempfile.TemporaryDirectory() as d:
+            tiny_model(d, experts=True)
+            ends = []
+            for turns in (False, True):
+                planner = self.Policy(d, device="cpu", top_k=0, lr=1e-2, lora_rank=4, on_cpu=turns)
+                worker, aggregator = self.policy(on_cpu=turns), self.policy(trainable=False, on_cpu=turns)
+                if turns:
+                    Turns([planner], [worker, aggregator])
+                texts = []
+                for _ in range(2):
+                    for p in (planner, worker, planner):
+                        texts.append([c.ids for c in self.write(p, self.ask(p, "find the year"), 5, greedy=True)])
+                    texts.append(aggregator.logprob(["the plan"], ["line one"]))
+                    for p in (worker, planner):
+                        p.update(self.lesson(p, 1.0, -1.0), epochs=1)
+                    if turns:               # the Planner's weights are there, the others wait
+                        self.assertNotEqual(planner.weights[0].data_ptr(), planner.home[0].data_ptr())
+                        self.assertEqual([p.weights[0].data_ptr() for p in (worker, aggregator)], [p.home[0].data_ptr() for p in (worker, aggregator)])
+                with tempfile.TemporaryDirectory() as out:
+                    worker.save(out)
+                    texts.append(self.Policy(out, device="cpu", trainable=False, top_k=0).logprob(["the plan"], ["line one"]))
+                ends.append((texts, [q.clone() for q in [*planner.params, *worker.params]]))
+            self.assertEqual(ends[0][0], ends[1][0])
+            self.assertTrue(all(torch.equal(a, b) for a, b in zip(ends[0][1], ends[1][1])))
 
     def test_running_out_of_memory_only_costs_time(self):
         p = self.policy(trainable=False)
@@ -346,6 +445,22 @@ class PolicyTest(unittest.TestCase):
             for e, g in zip(expected, got):
                 if e is not None:
                     self.assertTrue(torch.allclose(e, g, atol=2e-5), float((e - g).abs().max()))
+
+    def test_long_replies_are_trained_in_pieces(self):
+        from rolemas import policy
+
+        for top_k in (0, 4):
+            got = []
+            for piece in (1024, 3):
+                p = self.policy(top_k=top_k)
+                with patch.object(policy, "PIECE", piece), patch.object(p, "_step", lambda norm: 0.0):
+                    stats = p.update(self.lesson(p, 1.0, -0.5), epochs=1)
+                got.append((stats, [q.grad.clone() for q in p.params]))
+            (a, x), (b, y) = got
+            self.assertEqual((a["support_added"], a["policy_tokens"]), (b["support_added"], b["policy_tokens"]))
+            self.assertGreater(a["policy_tokens"], 12)
+            self.assertAlmostEqual(a["loss_pi"], b["loss_pi"], places=6)
+            self.assertTrue(all(torch.allclose(m, n, atol=1e-6) for m, n in zip(x, y)))
 
     def test_update_stays_finite_when_tokens_leave_the_top_k(self):
         p = self.policy(lr=0.3, top_k=2)

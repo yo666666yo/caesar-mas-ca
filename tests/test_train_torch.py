@@ -39,11 +39,12 @@ TAGS = ["<search>nolan</search>", "<search>gerwig</search>", "<open>d0</open>"]
 SPECIALS = ["<pad>", "<|im_end|>", "<unk>", "<|box_start|>", "<|box_end|>", "<|system|>", "<|user|>", "<|assistant|>"]
 
 
-def tiny_qwen(directory: str, seed: int) -> None:
+def tiny_qwen(directory: str, seed: int, experts: bool = False) -> None:
+    """experts: a mixture-of-experts model like SearchSwarm-30B-A3B."""
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import WhitespaceSplit
-    from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
+    from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
 
     words = sorted({w for _, t in DOCS for w in t.split()} | set("1. 2. 3. 4. find birth year of search films by DONE (uses report 1.1)".split())
                    | {"<answer>{}</answer>".format(y) for y in PEOPLE.values()} | {"<report>", "</report>", "Evidence:", *TAGS})
@@ -55,9 +56,14 @@ def tiny_qwen(directory: str, seed: int) -> None:
                          "{% if add_generation_prompt %}<|assistant|>{% endif %}")
     tok.save_pretrained(directory)
     torch.manual_seed(seed)
-    Qwen3ForCausalLM(Qwen3Config(vocab_size=len(tok), hidden_size=32, intermediate_size=64, num_hidden_layers=2,
-                                 num_attention_heads=4, num_key_value_heads=2, head_dim=8, eos_token_id=1, pad_token_id=0,
-                                 tie_word_embeddings=True)).save_pretrained(directory)
+    shape = dict(vocab_size=len(tok), hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
+                 num_key_value_heads=2, head_dim=8, eos_token_id=1, pad_token_id=0)
+    if experts:
+        model = Qwen3MoeForCausalLM(Qwen3MoeConfig(num_experts=4, num_experts_per_tok=2, norm_topk_prob=True, moe_intermediate_size=32,
+                                                   tie_word_embeddings=False, **shape))
+    else:
+        model = Qwen3ForCausalLM(Qwen3Config(tie_word_embeddings=True, **shape))
+    model.save_pretrained(directory)
 
 
 def reply(p, greedy):
@@ -135,7 +141,7 @@ class TrainTest(unittest.TestCase):
 
         cls.tmp = tempfile.TemporaryDirectory()
         d = cls.d = Path(cls.tmp.name)
-        tiny_qwen(str(d / "wideseek"), seed=1)
+        tiny_qwen(str(d / "swarm"), seed=1, experts=True)
         tiny_qwen(str(d / "base"), seed=2)
         (d / "corpus").mkdir()
         pq.write_table(pa.table({"docid": [i for i, _ in DOCS], "text": [t for _, t in DOCS]}), d / "corpus" / "0.parquet")
@@ -174,7 +180,8 @@ class TrainTest(unittest.TestCase):
     def weights(self, *parts):
         from safetensors.torch import load_file
 
-        return load_file(str(self.d.joinpath(*parts) / "model.safetensors"))
+        name = "lora.safetensors" if parts[-1] == "planner" else "model.safetensors"
+        return load_file(str(self.d.joinpath(*parts) / name))
 
     def same(self, a, b):
         return a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
@@ -185,7 +192,7 @@ class TrainTest(unittest.TestCase):
     def test_several_rounds_resume_and_evaluation(self):
         from rolemas import credit, evaluate
 
-        two = ["--planner-model", str(self.d / "wideseek")]
+        two = ["--planner-model", str(self.d / "swarm")]
         self.train("full", *two)
         rows = self.log("full")
         self.assertEqual(len(rows), 3)
@@ -215,13 +222,15 @@ class TrainTest(unittest.TestCase):
             self.assertEqual((s["update"], len(s["scores"]), len(s["replies"])), (0, len(s["rounds"]), len(s["rounds"]) + (s["ended"] == "done")))
         if len(samples) == 2:
             self.assertEqual(samples[0]["rounds"][:samples[0]["split"]], samples[1]["rounds"][:samples[0]["split"]])
-        # each role continues from its own model
+        # each role continues from its own model: the Planner with small matrices next to its weights, the Workers with their weights
         planner, worker = self.weights("full", "final_model", "planner"), self.weights("full", "final_model", "worker")
-        self.assertFalse(self.same(planner, self.weights("wideseek")))
+        info = json.loads((self.d / "full" / "final_model" / "planner" / "lora.json").read_text())
+        self.assertEqual((Path(info["base"]).name, info["rank"]), ("swarm", 16))
+        self.assertTrue(any(k.endswith("_B") and v.abs().sum() > 0 for k, v in planner.items()))
+        self.assertTrue(any("mlp" in k and k.endswith("_B") and v.abs().sum() > 0 for k, v in planner.items()))
         self.assertFalse(self.same(worker, self.weights("base")))
-        gap = lambda a, b: sum(float((a[k] - b[k]).norm()) for k in a)  # noqa: E731
-        self.assertLess(gap(planner, self.weights("wideseek")), gap(planner, self.weights("base")))
-        self.assertLess(gap(worker, self.weights("base")), gap(worker, self.weights("wideseek")))
+        gap = sum(float((worker[k] - v).norm() / v.norm()) for k, v in self.weights("base").items()) / len(worker)
+        self.assertLess(gap, 0.2)
 
         # a run that is killed during the third update and restarted ends with exactly the same models
         real, calls = credit.assign_credit, []
@@ -239,12 +248,17 @@ class TrainTest(unittest.TestCase):
         self.assertTrue(self.same(worker, self.weights("cut", "final_model", "worker")))
         self.assertEqual([r["credit"]["score_mean"] for r in rows], [r["credit"]["score_mean"] for r in self.log("cut")])
 
+        # with one GPU the Planner and the others take turns, which changes nothing
+        self.train("turns", *two, "--take-turns")
+        self.assertTrue(self.same(planner, self.weights("turns", "final_model", "planner")))
+        self.assertTrue(self.same(worker, self.weights("turns", "final_model", "worker")))
+
         # the trained team, and the team with only the Planner replaced
-        for name, worker_dir in (("ours", self.d / "full" / "final_model" / "worker"), ("planner_only", self.d / "base")):
+        for name, worker_dir, turns in (("ours", self.d / "full" / "final_model" / "worker", ["--take-turns"]), ("planner_only", self.d / "base", [])):
             self.run_main(evaluate, "--bench", "jsonl", "--data", str(self.d / "dev.jsonl"), "--search", "bm25", "--index",
                           str(self.d / "index"), "--judge", "none", "--device", "cpu", "--out", str(self.d / name),
                           "--planner-model", str(self.d / "full" / "final_model" / "planner"), "--worker-model", str(worker_dir),
-                          "--aggregator-model", str(self.d / "base"))
+                          "--aggregator-model", str(self.d / "base"), "--planner-base", str(self.d / "swarm"), *turns)
             r = json.loads((self.d / name / "result.json").read_text())
             self.assertEqual((r["n_questions"], r["greedy_cost"]["reports"]["verified"]), (1, 3))      # 2 Workers, then 1, then DONE
             rounds = r["greedy_rounds"]
@@ -265,7 +279,7 @@ class TrainTest(unittest.TestCase):
             for out in ("web", "again"):
                 self.run_main(evaluate, "--bench", "jsonl", "--data", str(self.d / "dev.jsonl"), "--search", "deepseek", "--cache",
                               str(self.d / "cache"), "--judge", "deepseek", "--device", "cpu", "--out", str(self.d / out),
-                              "--planner-model", str(self.d / "wideseek"), "--worker-model", str(self.d / "base"),
+                              "--planner-model", str(self.d / "swarm"), "--worker-model", str(self.d / "base"),
                               "--aggregator-model", str(self.d / "base"))
         first, second = (json.loads((self.d / out / "result.json").read_text()) for out in ("web", "again"))
         self.assertEqual((first["greedy_accuracy"], first["greedy_cost"]["reports"]["verified"]), (1.0, 3))
@@ -279,7 +293,7 @@ class TrainTest(unittest.TestCase):
         def evaluation(out, *more):
             self.run_main(evaluate, "--bench", "jsonl", "--data", str(self.d / "train.jsonl"), "--search", "bm25", "--index",
                           str(self.d / "index"), "--judge", "none", "--device", "cpu", "--batch", "1", "--out", str(self.d / out),
-                          "--planner-model", str(self.d / "wideseek"), "--worker-model", str(self.d / "base"),
+                          "--planner-model", str(self.d / "swarm"), "--worker-model", str(self.d / "base"),
                           "--aggregator-model", str(self.d / "base"), *more)
         evaluation("at_once")
         real, calls = evaluate.T.run_team, []
@@ -328,7 +342,7 @@ class TrainTest(unittest.TestCase):
             seen.append((worker, [s for s in samples if s.role == "worker" and s.replies]))
             return samples, info
         with patch.object(Policy, "_sampling_logits", pushed), patch.object(credit, "assign_credit", watched):
-            out = self.train("real", "--planner-model", str(self.d / "wideseek"), "--set", "worker_tool_calls=9", "--set", "max_new_report=8",
+            out = self.train("real", "--planner-model", str(self.d / "swarm"), "--set", "worker_tool_calls=9", "--set", "max_new_report=8",
                              "--set", "max_shown_tokens=60", "--set", "max_seq_tokens=1000", "--set", "gen_tokens=3000",
                              "--set", "top_k=12", updates=2, real=True)
             for worker, samples in seen[-1:]:           # what was sampled can be sampled again, reply by reply
@@ -352,15 +366,15 @@ class TrainTest(unittest.TestCase):
         from rolemas.policy import Policy
 
         with patch.object(Policy, "update", autospec=True, side_effect=Policy.update) as update:
-            self.train("same", "--planner-model", str(self.d / "wideseek"), updates=2)
+            self.train("same", "--planner-model", str(self.d / "swarm"), updates=2)
         self.assertEqual(len({id(c.args[0]) for c in update.call_args_list}), 2)          # Planner and Workers, nothing else
-        self.train("other", "--planner-model", str(self.d / "wideseek"), "--aggregator-model", str(self.d / "wideseek"), updates=1)
+        self.train("other", "--planner-model", str(self.d / "swarm"), "--aggregator-model", str(self.d / "swarm"), updates=1)
         same, other = self.log("same")[0]["credit"], self.log("other")[0]["credit"]
         self.assertEqual(same["lines_mean"], other["lines_mean"])                      # the same rollouts ...
         self.assertNotAlmostEqual(same["score_mean"], other["score_mean"], places=6)   # ... scored by another Aggregator
 
     def test_single_round(self):
-        self.train("one", "--planner-model", str(self.d / "wideseek"), "--set", "rounds=1", updates=1)
+        self.train("one", "--planner-model", str(self.d / "swarm"), "--set", "rounds=1", updates=1)
         row = self.log("one")[0]["credit"]
         self.assertEqual((row["planner_samples"], len(row["lines_mean"]), row["split"]), (2 * 3, 1, 0))
         self.assertEqual(row["ended"], {"done": 0, "rounds": 6, "length": 0})

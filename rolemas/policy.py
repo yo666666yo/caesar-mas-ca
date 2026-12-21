@@ -17,27 +17,36 @@ readings it has. The replies are scored where they stand. The suffix of each rea
 the positions that follow its cut, and may attend to the conversation up to the cut and to itself, so the model computes
 exactly what it would for "the conversation up to the cut, then the suffix" alone, and nothing else sees the suffix.
 
-Full-parameter training as in the lab's earlier runs: the bf16 model lives on the GPU; with offload=True the fp32
-master weights and the AdamW moments live in (pinned) CPU memory, and the optimiser step runs there.
+Two ways of training. All parameters (the Workers, 4B): the bf16 model lives on the GPU; with offload=True the fp32 master weights
+and the AdamW moments live in (pinned) CPU memory, and the optimiser step runs there. LoRA (the Planner, 30B; lora_rank > 0): the
+bf16 weights stay as they are, the small fp32 matrices of lora.py are trained on the GPU, and only they are saved.
+
+Models that do not fit on one GPU together take turns on it (Turns): the weights of the others wait in CPU memory.
 """
 from __future__ import annotations
 
+import functools
 import glob
+import json
 import os
 from contextlib import contextmanager
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from unittest.mock import patch
 
 import torch
+from torch.utils.checkpoint import checkpoint
 
 from . import decoding
 from .experts import stack_experts
+from .lora import add_lora
 from .policy_batches import budget_batches
 from .sequences import Conversation, Sample, Template
 
 MASTER_FILE = "master_fp32.pt"
+LORA_FILE, LORA_INFO = "lora.safetensors", "lora.json"
 MASK_CELLS = 600_000_000        # rows x length x length of one attention mask: two rows of 16k tokens
 WORTH_SHARING = 4096            # tokens that must be saved before prompts are read in two parts
+PIECE = 1024                    # tokens whose logits over the whole vocabulary are held at the same time in an update (1 GB)
 
 
 @contextmanager
@@ -68,29 +77,72 @@ def common_beginning(a: Sequence[int], b: Sequence[int]) -> int:
     return next((i for i in range(n) if a[i] != b[i]), n)
 
 
+class Turns:
+    """Parties of models that share one GPU. The weights of one party are there, those of the others wait in CPU memory. Any use of
+    a model calls its party (on_gpu)."""
+
+    def __init__(self, *parties: Sequence["Policy"]):
+        self.parties, self.there = [list(p) for p in parties], None
+        for policy in {id(q): q for party in self.parties for q in party}.values():
+            policy.park(self)
+
+    def call(self, policy: "Policy") -> None:
+        party = next(p for p in self.parties if policy in p)
+        if party is self.there:
+            return
+        for q in self.there or []:
+            q.leave()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        for q in party:
+            q.arrive()
+        self.there = party
+
+
+def on_gpu(method):
+    @functools.wraps(method)
+    def called(self, *args, **kwargs):
+        if self.turns is not None:
+            self.turns.call(self)
+        return method(self, *args, **kwargs)
+    return called
+
+
 class Policy:
     def __init__(self, model_path: str, lr: float = 1e-6, seed: int = 0, device: str = "cuda",
                  offload: bool = False, grad_ckpt: bool = True, weight_decay: float = 0.0,
                  train_tokens: int = 16384, gen_tokens: int = 128_000, row_budget: int = 3072,
                  trainable: bool = True, readout_plus: str = "<|box_start|>", readout_minus: str = "<|box_end|>",
                  readout_scale: float = 1.0, temperature: float = 1.0, top_k: int = 20,
-                 enable_thinking: bool = False, explicit_kv: bool = True, parked: bool = False):
-        """parked (inference only): the weights wait in CPU memory and are on the GPU only while converse() runs."""
+                 enable_thinking: bool = False, explicit_kv: bool = True, lora_rank: int = 0, lora_alpha: float = 32.0,
+                 base: str = "", on_cpu: bool = False):
+        """model_path: a model, or a directory that save() wrote for a model trained with LoRA; that holds the small matrices and the
+        place of the released model, which `base` overrides. on_cpu: load the weights into CPU memory; Turns moves them."""
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         torch.manual_seed(seed)
+        saved = None
+        if os.path.exists(os.path.join(model_path, LORA_INFO)):
+            with open(os.path.join(model_path, LORA_INFO)) as f:
+                saved = json.load(f)
+            lora_rank, lora_alpha = saved["rank"], saved["alpha"]
+        self.lora_from = {"base": os.path.abspath(base or (saved["base"] if saved else model_path)), "rank": lora_rank, "alpha": lora_alpha}
+        weights = self.lora_from["base"] if saved else model_path
         self.tok = AutoTokenizer.from_pretrained(model_path)
         if self.tok.pad_token is None:
             self.tok.pad_token = self.tok.eos_token
         dtype = torch.bfloat16 if str(device).startswith("cuda") else torch.float32
         try:
-            self.model = AutoModelForCausalLM.from_pretrained(model_path, dtype=dtype)
+            self.model = AutoModelForCausalLM.from_pretrained(weights, dtype=dtype)
         except TypeError:       # transformers older than 4.56 names the argument torch_dtype
-            self.model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=dtype)
-        if not trainable:
+            self.model = AutoModelForCausalLM.from_pretrained(weights, torch_dtype=dtype)
+        if lora_rank or not trainable:
             stack_experts(self.model)
-        if not parked:
+        self.lora = add_lora(self.model, lora_rank, lora_alpha) if lora_rank else {}
+        if not on_cpu:
             self.model.to(device)
+        for t in [*self.lora.values(), *self.model.buffers()]:
+            t.data = t.data.to(device)
         self.body = self.model.base_model
         self.head = self.model.get_output_embeddings()
         self.device, self.offload, self.trainable = device, offload, trainable
@@ -108,30 +160,51 @@ class Policy:
         self.model.config.use_cache = False
         if self.grad_ckpt:
             self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-        self.params = list(self.model.parameters())
+        own = {id(p) for p in self.lora.values()}
+        self.weights = [p for p in self.model.parameters() if id(p) not in own]         # of the released model, or all there are
+        self.params = list(self.lora.values()) or self.weights                          # what is trained
+        for p in self.weights:
+            p.requires_grad_(trainable and not self.lora)
+        for p in self.lora.values():
+            p.requires_grad_(trainable)
+        if saved:
+            self._load_lora(model_path)
         if trainable:
-            for p in self.params:
-                p.requires_grad_(True)
-            where = "cpu" if offload else device
-            self.master = [p.detach().to(where, torch.float32).clone() for p in self.params]
-            if offload and torch.cuda.is_available():
-                self.master = [m.pin_memory() for m in self.master]
-            for m in self.master:
-                m.requires_grad_(True)
+            if self.lora:
+                self.master = self.params
+            else:
+                where = "cpu" if offload else device
+                self.master = [p.detach().to(where, torch.float32).clone() for p in self.params]
+                if offload and torch.cuda.is_available():
+                    self.master = [m.pin_memory() for m in self.master]
+                for m in self.master:
+                    m.requires_grad_(True)
             self.opt = torch.optim.AdamW(self.master, lr=lr, weight_decay=weight_decay, foreach=True)
         else:
-            for p in self.params:
-                p.requires_grad_(False)
             self.model.eval()
-        self.home = None
-        if parked:
-            assert not trainable, "only a model that is not trained can be parked"
-            for p in self.params:                       # one by one: the memory never holds the model twice
-                if torch.cuda.is_available():
-                    p.data = p.data.pin_memory()
-            self.home = [p.data for p in self.params]
-            for b in self.model.buffers():
-                b.data = b.data.to(device)
+        self.turns: Optional[Turns] = None
+        self.changed = False                            # weights that were trained since they arrived on the GPU
+
+    # ---- taking turns on one GPU --------------------------------------------------------------------------------
+    def park(self, turns: Turns) -> None:
+        """From now on the weights are in CPU memory unless it is this model's turn. The LoRA matrices stay on the GPU."""
+        self.turns = turns
+        for p in self.weights:                          # one by one: the memory never holds the model twice
+            p.data = p.data.cpu()
+            if torch.cuda.is_available():
+                p.data = p.data.pin_memory()
+        self.home = [p.data for p in self.weights]
+
+    def arrive(self) -> None:
+        for p, home in zip(self.weights, self.home):
+            p.data = home.to(self.device, non_blocking=True, copy=True)
+
+    def leave(self) -> None:
+        for p, home in zip(self.weights, self.home):
+            if self.changed:
+                home.copy_(p.data)
+            p.data = home
+        self.changed = False
 
     def _single_token(self, token: str) -> int:
         ids = self.tok(token, add_special_tokens=False)["input_ids"]
@@ -200,26 +273,12 @@ class Policy:
         return out
 
     # ---- generation -------------------------------------------------------------------------------------------
-    @contextmanager
-    def _on_the_gpu(self):
-        if self.home is None:
-            yield
-            return
-        torch.cuda.empty_cache()
-        for p, home in zip(self.params, self.home):
-            p.data = home.to(self.device, non_blocking=True)
-        try:
-            yield
-        finally:
-            for p, home in zip(self.params, self.home):
-                p.data = home
-            torch.cuda.empty_cache()
-
+    @on_gpu
     @torch.no_grad()
     def converse(self, chats: Sequence[Conversation], act: Callable, max_new: int, greedy: bool = False) -> None:
         """Every conversation goes on, in place, until act() has no further message for it (team.py)."""
         self.model.eval()
-        with self._on_the_gpu(), decoding.with_cached_attention(self.model):
+        with decoding.with_cached_attention(self.model):
             self.gen_tokens = decoding.converse(self, list(chats), act, max_new, greedy, self.gen_tokens)
 
     def next_tokens(self, hidden, greedy: bool):
@@ -273,6 +332,26 @@ class Policy:
             logits = logits.gather(1, index).masked_fill(~valid, float("-inf"))
         return chosen - torch.logsumexp(logits, dim=-1)
 
+    def _reply_logprobs(self, h, targets, supports=None):
+        """Log-probabilities of reply tokens under the sampling distribution, with their gradient -> (values, supports, targets added
+        by hand). supports: the top-k sets, one entry per PIECE tokens; None: take them from these logits. The logits of a piece are
+        computed again in the backward pass instead of being kept."""
+        spans = [slice(a, a + PIECE) for a in range(0, len(targets), PIECE)]
+        added = 0
+        if supports is None:
+            supports = []
+            with torch.no_grad():
+                for s in spans:
+                    support, n = self._support(self._sampling_logits(h[s]), targets[s])
+                    supports.append(None if support is None else tuple(x.cpu() for x in support))
+                    added += n
+
+        def piece(hidden, tokens, *support):
+            return self._support_logprobs(self._sampling_logits(hidden), tokens, support or None)
+        values = [checkpoint(piece, h[s], targets[s], *[x.to(self.device) for x in support or ()], use_reentrant=False)
+                  for s, support in zip(spans, supports)]
+        return torch.cat(values), supports, added
+
     # ---- forward-only scoring -----------------------------------------------------------------------------------
     def _raw_logprobs(self, h, targets):
         logits = self.head(h).float()
@@ -285,6 +364,7 @@ class Policy:
             logits = logits.masked_fill(~keep, float("-inf"))
         return self._support_logprobs(logits, targets, None)
 
+    @on_gpu
     @torch.no_grad()
     def _score(self, seqs: Sequence[Tuple[List[int], List[int]]], token_logprobs) -> List[float]:
         """Sum over each completion of token_logprobs(hidden states, targets); seqs: (prompt ids, completion ids)."""
@@ -337,6 +417,7 @@ class Policy:
             out[i] = value
         return out
 
+    @on_gpu
     @torch.no_grad()
     def _score_on_trunk(self, trunk: List[int], seqs, cuts: Dict[int, int]) -> List[Tuple[int, float]]:
         out = []
@@ -376,6 +457,7 @@ class Policy:
         z = torch.nn.functional.linear(h.float(), w)
         return self.readout_scale * (z[:, 0] - z[:, 1])
 
+    @on_gpu
     @torch.no_grad()
     def read(self, samples: Sequence[Sample]) -> List[List[float]]:
         """The readings of every sample: scale * (logit of the plus token - logit of the minus token)."""
@@ -395,6 +477,7 @@ class Policy:
         return out
 
     # ---- update -----------------------------------------------------------------------------------------------
+    @on_gpu
     def update(self, samples: Sequence[Sample], clip_eps: float = 0.2, epochs: int = 2, value_coef: float = 0.5,
                max_grad_norm: float = 1.0, max_seq_tokens: int = 16384) -> Dict[str, float]:
         """loss = - mean over replies [ mean over tokens min(r * A, clip(r, 1 - eps, 1 + eps) * A) ]
@@ -421,7 +504,7 @@ class Policy:
         n_tokens = [sum(e - a for a, e, _ in s.replies) for s in kept]
         batches = self._batches(kept, self.train_tokens, rows=n_tokens)
         old: Dict[int, torch.Tensor] = {}           # per micro-batch: log-probabilities before the update
-        supports: Dict[int, Optional[Tuple]] = {}   # per micro-batch: the top-k sets the tokens were drawn from
+        supports: Dict[int, List] = {}              # per micro-batch: the top-k sets the tokens were drawn from
         support_added = 0
         stats = {"loss_pi": 0.0, "loss_v": 0.0, "grad_norm": 0.0, "clip_frac": 0.0, "approx_kl": 0.0}
         self.model.train()
@@ -450,18 +533,8 @@ class Policy:
                 loss = hidden.new_zeros((), dtype=torch.float32)
                 if rows:
                     h = hidden[torch.tensor(rows, device=self.device), torch.tensor(cols, device=self.device)]
-                    logits = self._sampling_logits(h)
-                    tgt = torch.tensor(targets, device=self.device)
-                    if epoch == 0:
-                        support, added = self._support(logits.detach(), tgt)
-                        supports[j] = None if support is None else tuple(x.cpu() for x in support)
-                        support_added += added
-                    elif supports[j] is not None:
-                        support = tuple(x.to(self.device) for x in supports[j])
-                    else:
-                        support = None
-                    logp = self._support_logprobs(logits, tgt, support)
-                    del logits
+                    logp, supports[j], added = self._reply_logprobs(h, torch.tensor(targets, device=self.device), supports.get(j))
+                    support_added += added
                     if epoch == 0:
                         old[j] = logp.detach().cpu()
                     old_lp = old[j].to(self.device)
@@ -497,11 +570,12 @@ class Policy:
         return stats
 
     def _step(self, max_grad_norm: float) -> float:
-        for p, m in zip(self.params, self.master):
-            m.grad = None if p.grad is None else p.grad.detach().to(m.device, torch.float32, non_blocking=True)
-            p.grad = None
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        if not self.lora:
+            for p, m in zip(self.params, self.master):
+                m.grad = None if p.grad is None else p.grad.detach().to(m.device, torch.float32, non_blocking=True)
+                p.grad = None
+            if torch.cuda.is_available():
+                torch.cuda.synchronize(self.device)
         grads = [m for m in self.master if m.grad is not None]
         if not grads:
             return 0.0
@@ -509,28 +583,69 @@ class Policy:
         if gnorm != gnorm or gnorm == float("inf"):
             raise FloatingPointError("non-finite gradient")
         self.opt.step()
-        with torch.no_grad():
-            for p, m in zip(self.params, self.master):
-                p.copy_(m.to(p.device, p.dtype, non_blocking=True))
+        if not self.lora:
+            self.changed = True
+            with torch.no_grad():
+                for p, m in zip(self.params, self.master):
+                    p.copy_(m.to(p.device, p.dtype, non_blocking=True))
         return gnorm
 
     # ---- checkpoints ------------------------------------------------------------------------------------------
     def save(self, path: str, with_master: bool = False) -> str:
+        """The whole model, or with LoRA only the small matrices and where the released model is."""
         os.makedirs(path, exist_ok=True)
-        self.model.save_pretrained(path)
         self.tok.save_pretrained(path)
+        if self.lora:
+            from safetensors.torch import save_file
+
+            save_file({name: p.detach().cpu().contiguous() for name, p in self.lora.items()}, os.path.join(path, LORA_FILE))
+            with open(os.path.join(path, LORA_INFO), "w") as f:
+                json.dump(self.lora_from, f, indent=1)
+        else:
+            self.model.save_pretrained(path)
         if with_master and self.trainable:
-            torch.save({"master": [m.detach().cpu() for m in self.master], "opt": self.opt.state_dict()},
-                       os.path.join(path, MASTER_FILE))
+            masters = [] if self.lora else [m.detach().cpu() for m in self.master]
+            torch.save({"master": masters, "opt": self.opt.state_dict()}, os.path.join(path, MASTER_FILE))
         return path
+
+    def _load_lora(self, path: str) -> None:
+        from safetensors.torch import load_file
+
+        state = load_file(os.path.join(path, LORA_FILE))
+        assert set(state) == set(self.lora), "{} was not saved by this model".format(path)
+        with torch.no_grad():
+            for name, p in self.lora.items():
+                p.copy_(state[name].to(p.device, p.dtype))
 
     def load(self, path: str) -> None:
         """Restore a state written by save(); with the master file the optimiser state is restored too."""
+        if self.lora:
+            self._load_lora(path)
+        else:
+            self._load_weights(path)
+        master_path = os.path.join(path, MASTER_FILE)
+        if not self.trainable:
+            return
+        with torch.no_grad():
+            if os.path.exists(master_path):
+                saved = torch.load(master_path, map_location="cpu")
+                self.opt.load_state_dict(saved["opt"])
+                if not self.lora:
+                    assert len(saved["master"]) == len(self.master)
+                    for p, m, s in zip(self.params, self.master, saved["master"]):
+                        m.copy_(s)
+                        p.copy_(m.to(p.device, p.dtype))
+            elif not self.lora:
+                for p, m in zip(self.params, self.master):
+                    m.copy_(p.float())
+
+    def _load_weights(self, path: str) -> None:
         from safetensors.torch import load_file
 
         state = {}
         for f in sorted(glob.glob(os.path.join(path, "*.safetensors"))):
             state.update(load_file(f))
+        self.changed = True
         with torch.no_grad():
             for name, p in self.model.named_parameters():
                 key = name if name in state else None
@@ -539,18 +654,3 @@ class Policy:
                     key = tied[0] if tied else None
                 assert key is not None, "checkpoint {} lacks {}".format(path, name)
                 p.copy_(state[key].to(p.device, p.dtype))
-        if not self.trainable:
-            return
-        master_path = os.path.join(path, MASTER_FILE)
-        with torch.no_grad():
-            if os.path.exists(master_path):
-                saved = torch.load(master_path, map_location="cpu")
-                assert len(saved["master"]) == len(self.master)
-                for m, s in zip(self.master, saved["master"]):
-                    m.copy_(s)
-                self.opt.load_state_dict(saved["opt"])
-                for p, m in zip(self.params, self.master):
-                    p.copy_(m.to(p.device, p.dtype))
-            else:
-                for p, m in zip(self.params, self.master):
-                    m.copy_(p.float())
