@@ -92,7 +92,7 @@ class TavilyTools:
 
 
 class BM25Tools:
-    """BM25 over a fixed corpus, built by `python -m caesar.tools build --corpus <dir of parquet> --out <index>`.
+    """BM25 over a fixed corpus, built by `python -m rolepo.tools build --corpus <dir of parquet> --out <index>`.
     Tokenisation: lower case, split on non-alphanumerics, no stemming. A hit shows the window of the document with
     the most distinct query terms; open() returns the document from its beginning."""
 

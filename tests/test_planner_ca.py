@@ -5,21 +5,10 @@ import math
 import random
 import unittest
 
-from caesar import planner_ca as PC
+from rolepo import planner_ca as PC
 
 
 class ScoreTest(unittest.TestCase):
-    def test_worked_example(self):
-        # plan A, B, C of the worked example; both Workers found their fact: score 0.80, reading differences
-        # +0.165 (A), +0.09 (B), 0 (C); beta = 1 -> plan level 0.545 (true mean 0.515)
-        y = PC.corrected_score(0.80, [0.340 - 0.175, 0.45 - 0.36, 0.0], 1.0)
-        self.assertAlmostEqual(y, 0.545)
-        # same plan, B found nothing: score 0.20, B's reading falls from 0.36 to 0
-        y2 = PC.corrected_score(0.20, [0.165, PC.planner_diff(0.36, 0.0), 0.0], 1.0)
-        self.assertAlmostEqual(y2, 0.395)
-        # the raw scores differ by 0.60, the corrected ones by 0.15
-        self.assertAlmostEqual(y - y2, 0.15)
-
     def test_group_relative(self):
         a = PC.group_relative([1.0, 0.0, 0.0, 0.0])
         self.assertAlmostEqual(a[0], 1.0)
@@ -122,169 +111,110 @@ class CalibratorTest(unittest.TestCase):
         self.assertEqual(other.start(0.9), cal.start(0.9))
 
 
-class SlotTest(unittest.TestCase):
-    def test_slots(self):
-        self.assertEqual(PC.slot_kinds(2, 4), ["R", "R", "S", "N"])
-        self.assertEqual(PC.slot_kinds(4, 4), ["R", "R", "R", "R"])
-        self.assertTrue(PC.well_formed(["R", "S", "N", "N"]))
-        self.assertTrue(PC.well_formed(["R", "R", "R", "R"]))
-        self.assertFalse(PC.well_formed(["R", "N", "S", "N"]))      # nothing may come before the stop
-        self.assertFalse(PC.well_formed(["R", "S", "R", "N"]))      # no line after the stop
-        self.assertFalse(PC.well_formed(["R", "S", "S", "N"]))
+class RoundCreditTest(unittest.TestCase):
+    """Question: the 2010 film with the Oscar for Best Visual Effects; where was its director born? (London)
+    Plan A finds the film (score after the first round 0.10); one continuation then finds the city (0.80), the other one
+    forgets to name the film and finds nothing (0.10). Plan B finds nothing (0.01); one continuation still finds nothing
+    (0.01), the other one finds the film (0.10)."""
+    final, stop = [[0.80, 0.10], [0.01, 0.10]], [0.10, 0.01]
+    none = [0.0, 0.0], [[0.0, 0.0], [0.0, 0.0]]
 
-    def test_plans_of_different_length_do_not_mix_illegally(self):
-        chain = PC.SwapChain([1, 3, 3], 3, seed=0)
-        for _ in range(500):
-            p = chain.propose()
-            if p is None:
-                continue
-            k, g, h, new_g, new_h = p
-            chain.apply(k, g, h)
-            for g2 in range(3):
-                self.assertTrue(PC.well_formed(chain.kinds_of(chain.key(g2))))
-        # every executed block is still used exactly once
-        used = sorted(b for ct in chain.contents() for b in ct)
-        self.assertEqual(used, sorted([(0, 0)] + [(g, k) for g in (1, 2) for k in range(3)]))
+    def close(self, a, b):
+        self.assertEqual(len(a), len(b))
+        for x, y in zip(a, b):
+            self.assertAlmostEqual(x, y)
 
+    def test_each_round_is_compared_within_its_own_state(self):
+        first, second = PC.plan_credits(self.final, self.stop, *self.none, beta=0.0)
+        self.close(first, [0.395, -0.395])                  # what comes of finding the film is part of the plan's score
+        self.close(second[0], [0.70, -0.70])                # same first round: only the second plan makes the difference
+        self.close(second[1], [-0.09, 0.09])                # a good continuation of a bad first round is still credited
 
-class ChainTest(unittest.TestCase):
-    def setUp(self):
-        rng = random.Random(7)
-        self.n_lines, self.K = [2, 2, 2], 2
-        self.blocks = [(g, k) for g in range(3) for k in range(2)]
-        # a planner whose second line depends on its first (coupled), and a score with a pairing effect
-        self.a = {b: rng.gauss(0, 1) for b in self.blocks}
-        self.pair = {(b0, b1): rng.gauss(0, 1) for b0 in self.blocks for b1 in self.blocks}
-        self.val = {b: rng.random() for b in self.blocks}
+    def test_the_myopic_ablation_hardly_pays_for_groundwork(self):
+        first, second = PC.plan_credits(self.final, self.stop, *self.none, beta=0.0, target="stop")
+        self.close(first, [0.09, -0.09])
+        self.close(second[0], [0.70, -0.70])
 
-    def logp(self, content):
-        return sum(self.a[b] for b in content) + 0.7 * self.pair[(content[0], content[1])]
+    def test_without_branching_a_continuation_is_compared_with_stopping(self):
+        first, second = PC.plan_credits([[0.80], [0.01]], self.stop, [0.0, 0.0], [[0.0], [0.0]], beta=0.0)
+        self.close(first, [0.79, -0.79])
+        self.close([a for row in second for a in row], [0.70, 0.0])
 
-    def y(self, content):
-        return self.val[content[0]] * self.val[content[1]]      # both lines are needed: a pure pairing effect
+    def test_the_luck_of_both_rounds_is_removed(self):
+        d1, d2 = [0.3, -0.2], [[0.3, -0.2], [-0.2, 0.3]]
+        first, second = PC.plan_credits(self.final, self.stop, d1, d2, beta=0.5)
+        ya = 0.45 - 0.5 * (0.3 + 0.05)                      # the second round enters by its mean over the continuations
+        yb = 0.055 - 0.5 * (-0.2 + 0.05)
+        self.close(first, [ya - yb, yb - ya])
+        gap = (0.80 - 0.5 * 0.3) - (0.10 + 0.5 * 0.2)       # the first round's luck is the same on both sides: not needed
+        self.close(second[0], [gap, -gap])
+        self.assertEqual(PC.first_round_parts(self.final, self.stop, d1, d2)[0], [0.45, 0.055])
+        self.assertEqual(PC.first_round_parts(self.final, self.stop, d1, d2, "stop"), (self.stop, d1))
 
-    def fns(self, calls):
-        def logp_fn(items):
-            calls["logp"] += len(items)
-            return [self.logp(ct) for _, ct in items]
+    def test_the_two_credits_give_an_unbiased_gradient_of_the_final_score(self):
+        # Every outcome of a small problem is enumerated. First round: plan a in {0, 1}, the Workers succeed (o = 1) or not.
+        # Second round: DONE (c = 0) or plan c in {1, 2}, whose Workers succeed (e = 1) or not. G = 2 plans, B = 2
+        # continuations, and reading differences whose mean is 0 for every plan in every state.
+        G, B, beta = 2, 2, 0.6
+        rng = random.Random(5)
+        phi1 = [0.3, -0.4]
+        phi2 = {(a, o): [rng.gauss(0, 1) for _ in range(3)] for a in (0, 1) for o in (0, 1)}
+        p1 = [0.3, 0.8]                                                                     # success of plan a
+        p2 = {(a, o, c): rng.uniform(0.1, 0.9) for a, o in phi2 for c in (1, 2)}
+        stop = {(a, o): rng.uniform(0.0, 0.3) for a, o in phi2}
+        final = {(a, o, c, e): rng.uniform(0.0, 1.0) for a, o, c in p2 for e in (0, 1)}
+        final.update({(a, o, 0, 0): stop[a, o] for a, o in phi2})
+        d1 = {(a, o): (0.4 + a) * (o - p1[a]) for a, o in phi2}
+        d2 = {(a, o, c, e): 0.5 * c * (e - p2[a, o, c]) for a, o, c in p2 for e in (0, 1)}
+        d2.update({(a, o, 0, 0): 0.0 for a, o in phi2})
 
-        def y_fn(items):
-            calls["y"] += len(items)
-            return [self.y(ct) for _, ct in items]
-        return logp_fn, y_fn
+        def softmax(v):
+            z = [math.exp(x) for x in v]
+            return [x / sum(z) for x in z]
 
-    def test_no_swaps_is_plain_group_relative_credit(self):
-        calls = {"logp": 0, "y": 0}
-        logp_fn, y_fn = self.fns(calls)
-        chain = PC.SwapChain(self.n_lines, self.K, seed=1)
-        own = chain.contents()
-        coefs, stats = PC.run_chains([chain], 0, logp_fn, y_fn)
-        credit = PC.group_relative([self.y(ct) for ct in own])
-        for ct, a in zip(own, credit):
-            self.assertAlmostEqual(coefs[0][ct], a / 3)
-        self.assertEqual(calls["logp"], 0)                       # no probability is needed without swaps
+        def second_round(p2nd, a, o):
+            for c in range(3):
+                for e, pe in ([(0, 1.0)] if c == 0 else [(0, 1 - p2[a, o, c]), (1, p2[a, o, c])]):
+                    yield c, e, p2nd[c] * pe
 
-    def test_chain_matches_exact_joint_probability_weighting(self):
-        states = PC.enumerate_states(self.n_lines, self.K)
-        self.assertEqual(len(states), 36)                        # 3! reassignments per slot
-        exact = PC.exact_coefs(states, self.logp, self.y)
-        calls = {"logp": 0, "y": 0}
-        logp_fn, y_fn = self.fns(calls)
-        total = {}
-        runs, steps = 40, 3000
-        for seed in range(runs):
-            coefs, stats = PC.run_chains([PC.SwapChain(self.n_lines, self.K, seed=seed)], steps, logp_fn, y_fn)
-            for ct, v in coefs[0].items():
-                total[ct] = total.get(ct, 0.0) + v / runs
-        for ct in set(exact) | set(total):
-            self.assertAlmostEqual(total.get(ct, 0.0), exact.get(ct, 0.0), delta=0.01)
-        # caching: only the 9 possible plans are ever scored per chain, however long it runs
-        self.assertLessEqual(calls["y"], runs * 9)
-        self.assertLessEqual(calls["logp"], runs * 9)
+        def objective(first, second):
+            pi1 = softmax(first)
+            return sum(pi1[a] * (p1[a] if o else 1 - p1[a]) * p * final[a, o, c, e]
+                       for a, o in second for c, e, p in second_round(softmax(second[a, o]), a, o))
 
-    def test_uniform_ablation_differs_and_matches_its_own_reference(self):
-        states = PC.enumerate_states(self.n_lines, self.K)
-        weighted = PC.exact_coefs(states, self.logp, self.y)
-        uniform = PC.exact_coefs(states, self.logp, self.y, use_weights=False)
-        self.assertGreater(max(abs(weighted[ct] - uniform[ct]) for ct in weighted), 0.01)
-        calls = {"logp": 0, "y": 0}
-        logp_fn, y_fn = self.fns(calls)
-        total = {}
-        for seed in range(20):
-            coefs, _ = PC.run_chains([PC.SwapChain(self.n_lines, self.K, seed=seed)], 3000, logp_fn, y_fn,
-                                     use_weights=False)
-            for ct, v in coefs[0].items():
-                total[ct] = total.get(ct, 0.0) + v / 20
-        for ct in uniform:
-            self.assertAlmostEqual(total.get(ct, 0.0), uniform[ct], delta=0.01)
-        self.assertEqual(calls["logp"], 0)
+        keys = [("first", i) for i in range(2)] + [(state, i) for state in phi2 for i in range(3)]
+        exact = {}
+        for key in keys:                                    # the true gradient, by central differences
+            value = []
+            for step in (1e-5, -1e-5):
+                first, second = list(phi1), {k: list(v) for k, v in phi2.items()}
+                (first if key[0] == "first" else second[key[0]])[key[1]] += step
+                value.append(objective(first, second))
+            exact[key] = (value[0] - value[1]) / 2e-5
 
-    def test_swapping_averages_out_pairing_luck(self):
-        # two sibling plans of the same value; this time plan 0 drew (found, missed) and plan 1 (missed, found).
-        # a product planner (every combination equally likely): after swapping, both plans get the same level
-        found = {(0, 0): 1.0, (0, 1): 0.0, (1, 0): 0.0, (1, 1): 1.0}
-
-        def y_fn(items):
-            return [found[ct[0]] * found[ct[1]] for _, ct in items]
-
-        def logp_fn(items):
-            return [0.0 for _ in items]
-        coefs, stats = PC.run_chains([PC.SwapChain([2, 2], 2, seed=3)], 4000, logp_fn, y_fn)
-        self.assertEqual(stats["accept_rate"], 1.0)
-        self.assertEqual(stats["distinct_states"], 2.0)
-        lucky = ((0, 0), (1, 1))                                 # the recombined plan that has both facts
-        self.assertAlmostEqual(coefs[0][lucky], 0.25, delta=0.02)     # credit +1 in half of the states, G = 2
-        self.assertAlmostEqual(coefs[0][((0, 0), (0, 1))], 0.0, delta=1e-9)
-
-    def test_impossible_plans_are_never_entered(self):
-        # the Planner cannot write the recombined plans (probability zero under its truncated sampling)
-        def logp_fn(items):
-            return [0.0 if ct[0][0] == ct[1][0] else float("-inf") for _, ct in items]
-
-        def y_fn(items):
-            return [1.0 for _ in items]
-        chain = PC.SwapChain([2, 2, 2], 2, seed=5)
-        own = chain.contents()
-        coefs, stats = PC.run_chains([chain], 300, logp_fn, y_fn)
-        self.assertEqual(chain.contents(), own)
-        self.assertEqual(stats["accept_rate"], 0.0)
-        self.assertEqual(stats["distinct_states"], 1.0)
-
-    def test_no_swaps_when_the_observed_plan_has_probability_zero(self):
-        # bf16 rounding can push a sampled token just outside the top-k set: fall back to plain group-relative credit
-        chain = PC.SwapChain([2, 2, 2], 2, seed=5)
-        own = chain.contents()
-        _, stats = PC.run_chains([chain], 200, lambda items: [float("-inf")] * len(items),
-                                 lambda items: [1.0] * len(items))
-        self.assertEqual(chain.contents(), own)
-        self.assertEqual(stats["accept_rate"], 0.0)
-        self.assertEqual(stats["observed_zero_prob"], 3)
-
-    def test_frozen_plans_match_the_exact_weighting_over_the_others(self):
-        # plan 1 was not sampled in canonical form: it stays as it is and the other plans are still weighted exactly
-        logp = {ct: -0.3 * i for i, ct in enumerate(sorted(
-            {ct for st in PC.enumerate_states([2, 2, 2], 2) for ct in st}))}
-        y = {ct: math.sin(3.0 * i) for i, ct in enumerate(logp)}
-        chain = PC.SwapChain([2, 2, 2], 2, seed=11, frozen=[1])
-        own = chain.contents()[1]
-        states = [st for st in PC.enumerate_states([2, 2, 2], 2) if st[1] == own]
-        exact = PC.exact_coefs(states, logp.get, y.get)
-
-        def logp_fn(items):
-            self.assertNotIn(own, [ct for _, ct in items])          # a frozen plan is never scored
-            return [logp[ct] for _, ct in items]
-        coefs, stats = PC.run_chains([chain], 40000, logp_fn, lambda items: [y[ct] for _, ct in items])
-        self.assertEqual(stats["frozen"], 1)
-        for ct, v in exact.items():
-            self.assertAlmostEqual(coefs[0].get(ct, 0.0), v, delta=0.02)
-
-    def test_several_questions_are_batched_and_seeded(self):
-        calls = {"logp": 0, "y": 0}
-        logp_fn, y_fn = self.fns(calls)
-        a, _ = PC.run_chains([PC.SwapChain(self.n_lines, self.K, seed=s) for s in (1, 2)], 50, logp_fn, y_fn)
-        b, _ = PC.run_chains([PC.SwapChain(self.n_lines, self.K, seed=s) for s in (1, 2)], 50, logp_fn, y_fn)
-        self.assertEqual(a, b)                                   # same seeds, same walk
-        self.assertNotEqual(a[0], a[1])
+        pi1, pi2 = softmax(phi1), {k: softmax(v) for k, v in phi2.items()}
+        starts = [(a, o, pi1[a] * (p1[a] if o else 1 - p1[a])) for a in (0, 1) for o in (0, 1)]
+        families = []                                       # one first-round plan with its two continuations
+        for a, o, p in starts:
+            for x in second_round(pi2[a, o], a, o):
+                for y in second_round(pi2[a, o], a, o):
+                    families.append((a, o, (x[:2], y[:2]), p * x[2] * y[2]))
+        self.assertAlmostEqual(sum(f[-1] for f in families), 1.0)
+        mean = {key: 0.0 for key in keys}
+        for f in families:
+            for g in families:
+                group, prob = (f, g), f[-1] * g[-1]
+                first, second = PC.plan_credits([[final[(a, o) + x] for x in xs] for a, o, xs, _ in group],
+                                                [stop[a, o] for a, o, _, _ in group], [d1[a, o] for a, o, _, _ in group],
+                                                [[d2[(a, o) + x] for x in xs] for a, o, xs, _ in group], beta)
+                for (a, o, xs, _), a1, a2 in zip(group, first, second):
+                    for i in range(2):                      # d log softmax / d logit = indicator - probability
+                        mean["first", i] += prob * a1 * ((i == a) - pi1[i]) / G
+                    for (c, _), credit in zip(xs, a2):
+                        for i in range(3):
+                            mean[(a, o), i] += prob * credit * ((i == c) - pi2[a, o][i]) / (G * B)
+        for key in keys:
+            self.assertAlmostEqual(mean[key], exact[key], places=7)
 
 
 if __name__ == "__main__":

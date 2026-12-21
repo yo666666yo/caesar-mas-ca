@@ -1,10 +1,14 @@
-"""The team and the credit glue, end to end on CPU with a stand-in model (no torch, no network):
+"""The team and the credit glue, end to end on CPU with stand-in models (no torch, no network):
 
     python -m unittest tests.test_team_credit -v
 
-The stand-in follows fixed rules, so every number below can be checked by hand. Question: how many years apart
-were Nolan and Villeneuve born (reference answer "3"). The Aggregator's probability of "3" is 0.1, plus 0.4 when a
-report shown to it quotes Nolan's year and 0.4 when one quotes Villeneuve's year.
+The stand-ins follow fixed rules, so every number below can be checked by hand. Question: in which city was the director of
+the 2010 film with the Oscar for Best Visual Effects born? (London). Two first-round plans, two continuations each:
+
+    plan A finds the film        A-a names the film and finds the city     A-b forgets the film's name and finds nothing
+    plan B finds nothing         B-a finds nothing again                   B-b finds the film
+
+The Aggregator's probability of "London": 0.01 without a report, 0.10 with the film, 0.75 with the city, 0.80 with both.
 """
 from __future__ import annotations
 
@@ -12,26 +16,26 @@ import math
 import re
 import unittest
 
-from caesar import credit as CR
-from caesar import evaluate as EV
-from caesar import evidence as E
-from caesar import planner_ca as PC
-from caesar import prompts as PR
-from caesar import team as T
-from caesar import train as TR
-from caesar.config import Config
-from caesar.generation import Generated, cut_at_stop, sampled_tokens
-from caesar.tools import StaticTools
+from rolepo import credit as CR
+from rolepo import evaluate as EV
+from rolepo import evidence as E
+from rolepo import planner_ca as PC
+from rolepo import prompts as PR
+from rolepo import team as T
+from rolepo import train as TR
+from rolepo.config import Config
+from rolepo.generation import Generated, cut_at_stop, sampled_tokens
+from rolepo.tools import StaticTools
 
-DOCS = {"d1": "Christopher Nolan was born on 30 July 1970 in London England.",
-        "d2": "Denis Villeneuve was born on 3 October 1967 in Quebec Canada.",
-        "d3": "Oscars are awarded every spring in Los Angeles California."}
-QUESTION = "How many years apart were Nolan and Villeneuve born?"
-PLANS = ["1. Nolan born\n2. Villeneuve born",          # both lines useful
-         "1. Nolan born\n2. Oscars awarded",           # second line useless
-         "1. Nolan born (guess)\n2. Villeneuve born"]  # first Worker invents its quote
-
-
+DOCS = {"film": "Inception won the Academy Award for Best Visual Effects in 2010.",
+        "city": "Christopher Nolan the director of Inception was born in London England.",
+        "none": "Oscars are awarded every spring in Los Angeles California."}
+QUESTION = "In which city was the director of the 2010 film with the Oscar for Best Visual Effects born?"
+FIRST = ["1. Which film won Best Visual Effects in 2010", "1. Search the question itself"]
+SECOND = ["1. The film is Inception, find where its director was born (uses report 1)",
+          "1. Find where the director of this film was born", "1. Search the question itself once more", "1. Find out which film it was"]
+FINDS = {"Which film won Best Visual Effects in 2010": "film", "Find out which film it was": "film",
+         "The film is Inception, find where its director was born": "city"}
 END = 0
 
 
@@ -44,127 +48,192 @@ def reply(text, stopped=True):
     return Generated(text, toks(text, stopped), stopped)
 
 
-class FakeModel:
-    """Chat formatting, scripted generation and rule-based forward passes."""
+class Fake:
+    """A model that can only do what its role needs."""
+    tag = "?"
 
-    def __init__(self, plans=PLANS):
-        self.plans, self.n_plans = list(plans), 0
-        self.read_calls, self.logprob_calls = 0, 0
+    def __init__(self):
+        self.prompts = []
 
     def chat(self, messages):
-        return "".join("<|{}|>{}\n".format(m["role"], m["content"]) for m in messages) + "<|assistant|>"
-
-    @staticmethod
-    def subtask(prompt):
-        return re.search(r"Your subtask:\n(.*)", prompt).group(1).strip()
+        return self.tag + "".join("<|{}|>{}\n".format(m["role"], m["content"]) for m in messages) + "<|assistant|>"
 
     def generate(self, prompts, max_new, greedy=False):
-        out = []
-        for p in prompts:
-            if "You lead a research team" in p:
-                out.append(self.plans[self.n_plans % len(self.plans)])
-                self.n_plans += 1
-            elif "You write the team's final answer" in p:
-                out.append("<answer>3</answer>")
-            elif "Search results:" not in p:
-                out.append("<search>{}</search>".format(self.subtask(p)))
-            else:
-                docid, passage = re.search(r"Search results:\n\[(\w+)\] \w+\n(.*)", p).groups()
-                quote = " ".join(passage.split()[:8])
-                if "(guess)" in self.subtask(p):
-                    quote = quote.replace("1970", "1971")
-                out.append('<report>\nFinding: see the quote.\nEvidence: "{}" [{}]\nCandidate answer: unknown\n'
-                           '</report>'.format(quote, docid))
-        return [t if isinstance(t, Generated) else reply(t) for t in out]
+        self.prompts += prompts
+        self.asked = (max_new, greedy)
+        return [t if isinstance(t, Generated) else reply(t) for t in (self.answer(p) for p in prompts)]
 
-    completion_ids = staticmethod(toks)
 
-    def sample_logprob(self, prompts, token_ids):
-        self.scored = getattr(self, "scored", []) + [tuple(t) for t in token_ids]
-        return [-0.01 * len(t) for t in token_ids]      # every recombination is about as likely
+class FakePlanner(Fake):
+    tag = "P:"
 
-    def logprob(self, prompts, completions):
-        self.logprob_calls += len(prompts)
-        out = []
-        for p, c in zip(prompts, completions):
-            assert c.startswith("<answer>")         # the plain model only scores the reference answer
-            out.append(math.log(0.1 + 0.4 * ("1970" in p) + 0.4 * ("1967" in p)))
-        return out
+    def __init__(self, first=FIRST, second=SECOND):
+        super().__init__()
+        self.replies = {False: list(first), True: list(second)}
+
+    def answer(self, p):
+        kind = self.replies["The first round is over." in p]
+        kind.append(kind.pop(0))
+        return kind[-1]
+
+
+class FakeWorker(Fake):
+    tag = "W:"
+
+    @staticmethod
+    def subtask(p):
+        return re.search(r"Your subtask:\n(.*)", p).group(1).strip()
+
+    def answer(self, p):
+        doc = FINDS.get(self.subtask(p))
+        if "(guess)" in self.subtask(p):
+            return '<report>\nFinding: made up.\nEvidence: "this sentence was never shown to me" [film]\n</report>'
+        if "Search results:" not in p:
+            return "<search>{}</search>".format(self.subtask(p))
+        if doc is None:
+            return "<report>\nFinding: nothing found\n</report>"
+        if "Page [" not in p:
+            return "<open>{}</open>".format(doc)
+        return '<report>\nFinding: see the quote.\nEvidence: "{}" [{}]\n</report>'.format(DOCS[doc].rstrip("."), doc)
 
     def read(self, contexts):
-        self.read_calls += len(contexts)
+        self.contexts = contexts
+        return [0.5 if "Page [" in c or "Finding: see the quote." in c else 0.2 for c in contexts]
+
+
+class FakeAggregator(Fake):
+    tag = "A:"
+
+    def answer(self, p):
+        return "<answer>{}</answer>".format("London" if "born in London" in p else "Paris")
+
+    def logprob(self, prompts, completions):
         out = []
-        for c in contexts:
-            if "Oscars" in self.subtask(c):
-                out.append(0.0)                     # a line that cannot help: reading 0 from the start
-            else:
-                out.append(0.35 if ("Search results:" in c or "Finding: see the quote." in c) else 0.2)
+        for p, c in zip(prompts, completions):
+            assert c == "<answer>London</answer>"           # it only scores the reference answer
+            film, city = "won the Academy Award" in p, "born in London" in p
+            out.append(math.log({(0, 0): 0.01, (1, 0): 0.10, (0, 1): 0.75, (1, 1): 0.80}[film, city]))
         return out
 
 
 def make_cfg(**kw):
     cfg = Config()
-    cfg.update(dict(dict(search_topk=1, worker_tool_calls=2, warmup_updates=0, beta_warmup=0, n_swaps=0,
-                         max_lines=2, plans_per_question=3), **kw))
+    cfg.update(dict(dict(search_topk=1, worker_tool_calls=2, warmup_updates=0, beta_warmup=0, max_lines=2,
+                         plans_per_question=2), **kw))
     return cfg
 
 
-def rollout_group(model, cfg, n=3):
-    group = [T.Rollout("q1", QUESTION, "3") for _ in range(n)]
-    T.run_team(group, model.generate, model.chat, StaticTools(DOCS), cfg, source="corpus")
-    return group
+class World:
+    """One question played through, with everything the tests look at."""
+
+    def __init__(self, planner=None, n=2, on_plan=None, greedy=False, **kw):
+        self.cfg = make_cfg(**kw)
+        self.planner, self.worker, self.aggregator = planner or FakePlanner(), FakeWorker(), FakeAggregator()
+        self.team = T.Team(T.Role(self.planner), T.Role(self.worker), T.Role(self.aggregator))
+        starts = [T.Rollout("q1", QUESTION, "London") for _ in range(n)]
+        self.group = T.run_team(starts, self.team, StaticTools(DOCS), self.cfg, "corpus", greedy, self.cfg.branches, on_plan)
+
+    def credit(self, beta=0.0, update=5):
+        state = CR.CreditState(self.cfg)
+        state.beta.add([[0.0, 1.0]], [[0.0, beta]] if beta else [[0.0, -1.0]])          # history with this slope (0 or 1)
+        out = CR.assign_credit([self.group], self.worker, self.aggregator, self.cfg, state, update, "corpus")
+        return (*out, state)
 
 
 class TeamTest(unittest.TestCase):
-    def setUp(self):
-        self.model, self.cfg = FakeModel(), make_cfg()
-        self.group = rollout_group(self.model, self.cfg)
+    def test_two_rounds_share_the_first_one(self):
+        w = World()
+        (a, b), (c, d) = w.group
+        self.assertIs(a.rounds[0], b.rounds[0])
+        self.assertIsNot(a.rounds[0], c.rounds[0])
+        self.assertEqual(a.rounds[0].lines, ["Which film won Best Visual Effects in 2010"])
+        self.assertEqual([[len(r.rounds[1].blocks) for r in f] for f in w.group], [[1, 1], [1, 1]])
+        self.assertEqual([s.kind for s in a.rounds[1].blocks[0].steps], ["search", "open", "report"])
+        self.assertEqual([[r.rounds[t].blocks[0].status for r in f] for f in w.group for t in (0, 1)],
+                         [[E.VERIFIED] * 2, [E.VERIFIED, E.UNSUPPORTED], [E.UNSUPPORTED] * 2, [E.UNSUPPORTED, E.VERIFIED]])
+        self.assertEqual([[T.extract_answer(x) for x in (r.first_answer, r.answer_text)] for f in w.group for r in f],
+                         [["Paris", "London"], ["Paris", "Paris"], ["Paris", "Paris"], ["Paris", "Paris"]])
+        # 2 first-round Workers (3 + 2 steps) and 4 second-round Workers (3 + 2 + 2 + 3): nothing is run twice
+        self.assertEqual(len(w.worker.prompts), 15)
+        self.assertEqual((len(w.planner.prompts), len(w.aggregator.prompts)), (2 + 4, 2 + 4))
+        self.assertEqual(w.aggregator.asked[1], True)                    # the Aggregator is greedy in training, too
+        self.assertEqual(w.planner.asked, (w.cfg.max_new_second_plan, False))
+        self.assertEqual(w.team.worker.tokens, sum(len(s.completion.token_ids) for s in
+                                                   [s for ln in CR.executed_lines([w.group]) for s in ln.block.steps]))
 
-    def test_plan_steps_and_reports(self):
-        a, b, c = self.group
-        self.assertEqual(a.lines, ["Nolan born", "Villeneuve born"])
-        self.assertEqual([s.kind for s in a.blocks[0].steps], ["search", "report"])
-        self.assertEqual([blk.status for blk in a.blocks], [E.VERIFIED, E.VERIFIED])
-        self.assertEqual([blk.status for blk in c.blocks], [E.FABRICATED, E.VERIFIED])
-        self.assertEqual(a.blocks[0].tool_calls, 1)
-        self.assertEqual(T.extract_answer(a.answer_text), "3")
-        # a fabricated report never reaches the Aggregator
-        self.assertEqual([k for k, _, _ in c.reports()], [1])
-        self.assertNotIn("1971", T.aggregator_prompt(c, self.model.chat))
-        # removing one report leaves the text of the other unchanged (reports keep their line number)
-        self.assertIn("Report for line 2", T.aggregator_prompt(a, self.model.chat, without=0))
+    def test_what_the_planner_sees_in_the_second_round(self):
+        w = World()
+        first, second = w.group[0][0].rounds[0].prompt, w.group[0][0].rounds[1].prompt
+        self.assertIn("at most two rounds", first)                       # it knows from the start that it may go on
+        self.assertTrue(second.startswith(first[:-len("<|assistant|>")]))         # the conversation goes on
+        self.assertIn("<|assistant|>" + FIRST[0], second)
+        self.assertIn("Report 1 (subtask: Which film won Best Visual Effects in 2010):\nFinding: see the quote.", second)
+        self.assertIn("The team's current answer: Paris", second)
+        self.assertNotIn("Search results", second)                       # not how the Workers searched
+        other = w.group[1][0].rounds[1].prompt
+        self.assertIn("Report 1 (subtask: Search the question itself): discarded, because it quotes no evidence", other)
+        self.assertNotIn("nothing found", other)                         # the text of a discarded report is not shown
 
-    def test_worker_never_sees_the_other_lines_but_the_reading_does(self):
-        a = self.group[0]
-        for step in a.blocks[0].steps:
-            self.assertNotIn("2. Villeneuve born", step.prompt)     # the plan is not in the Worker's context
-        ctx = T.step_read_contexts(a.lines, 0, a.blocks[0], self.model.chat)
-        self.assertEqual(len(ctx), 2)
-        for c in ctx:
-            self.assertIn("2. Villeneuve born", c)
-            self.assertIn("You are working on line 1", c)
-        self.assertEqual(ctx[0], T.start_read_context(QUESTION, a.lines, 0, "Nolan born", self.model.chat,
-                                                      self.cfg, "corpus"))
-        self.assertTrue(ctx[1].startswith(a.blocks[0].steps[1].prompt[:-len("<|assistant|>")]))
-        hand = T.handoff_read_context(QUESTION, a.lines, 0, a.blocks[0], self.model.chat, self.cfg, "corpus")
+    def test_the_tag_is_seen_by_nobody_else(self):
+        w = World()
+        a = w.group[0][0]
+        self.assertEqual((a.rounds[1].lines, a.rounds[1].uses), ([SECOND[0][3:-len(" (uses report 1)")]], [(0,)]))
+        w.credit()
+        for text in w.worker.prompts + w.aggregator.prompts + w.worker.contexts:
+            self.assertNotIn("uses report", text)
+        self.assertIn("Report of round 2, line 1 (subtask: The film is Inception", w.aggregator.prompts[2])
+        self.assertIn("Report of round 1, line 1 (subtask: Which film", w.aggregator.prompts[2])
+
+    def test_a_worker_sees_its_own_line_only_and_the_reading_sees_the_plans(self):
+        w = World(FakePlanner(first=[FIRST[0] + "\n2. Search the question itself"]), n=1)
+        r = w.group[0][0]
+        for b in r.blocks:
+            for s in b.steps:
+                self.assertEqual(sum(line in s.prompt for line in r.rounds[0].lines + r.rounds[1].lines), 1)
+        plans = [rd.lines for rd in r.rounds]
+        ctx = T.step_read_contexts(plans[:1], 1, r.rounds[0].blocks[1], w.worker.chat)
+        self.assertIn("1. Which film won Best Visual Effects in 2010\n2. Search the question itself\nYou are working on line 2.", ctx[0])
+        self.assertEqual(ctx[0], T.start_read_context(QUESTION, plans[:1], 1, w.worker.chat, w.cfg, "corpus"))
+        second = T.start_read_context(QUESTION, plans, 0, w.worker.chat, w.cfg, "corpus")
+        self.assertIn("first plan for this question was:\n1. Which film", second)
+        self.assertIn("second plan:\n1. The film is Inception", second)
+        self.assertIn("line 1 of the second plan", second)
+        self.assertNotIn("see the quote", second)                        # the reading sees plans, not reports
+        hand = T.handoff_read_context(QUESTION, plans[:1], 0, r.rounds[0].blocks[0], w.worker.chat, w.cfg, "corpus")
         self.assertIn("Finding: see the quote.", hand)
-        self.assertNotIn("Search results:", hand)       # short on purpose: question, subtask, report, plan
+        self.assertNotIn("Search results:", hand)
 
-    def test_forced_report_and_malformed_plan(self):
-        class Stubborn(FakeModel):
-            def generate(self, prompts, max_new, greedy=False):
-                if "You lead" in prompts[0]:
-                    return [reply("I think we should just search.")] * len(prompts)
-                return [reply("<search>Nolan born</search>" if "Hand in your <report> now" not in p
-                              else "nothing found") for p in prompts]
-        cfg = make_cfg()
-        r = T.Rollout("q", QUESTION, "3")
-        model = Stubborn()
-        T.run_team([r], model.generate, model.chat, StaticTools(DOCS), cfg, source="corpus")
-        self.assertEqual(r.lines, [PR.CONTROL_SUBTASK])              # no numbered line: one Worker on the question
-        self.assertTrue(r.meta["plan_fallback"])
-        self.assertEqual([s.kind for s in r.blocks[0].steps], ["search", "search", "report"])
-        self.assertEqual(r.blocks[0].status, E.UNSUPPORTED)
+    def test_done_and_malformed_replies(self):
+        w = World(FakePlanner(second=["DONE", "I think the answer is Paris.", "DONE", SECOND[3]]))
+        (a, b), (c, d) = w.group
+        self.assertEqual([r.rounds[1].done for r in (a, b, c, d)], [True, True, True, False])
+        self.assertEqual([r.rounds[1].meta["malformed"] for r in (a, b, c, d)], [False, True, False, False])
+        self.assertEqual(len(w.aggregator.prompts), 2 + 1)               # DONE keeps the answer of the first round
+        _, _, info, _ = w.credit()
+        self.assertAlmostEqual(a.score, 0.10)
+        self.assertEqual(a.score, a.first_score)
+        self.assertEqual((info["second_round"]["done"], info["second_round"]["malformed"]), (0.75, 0.25))
+
+    def test_uses_must_name_a_report_that_was_shown(self):
+        self.assertEqual(T.split_uses("Find X (uses reports 1 and 3)"), ("Find X", [0, 2]))
+        self.assertEqual(T.split_uses("Find X ( Uses report 2 )"), ("Find X", [1]))
+        self.assertEqual(T.split_uses("Find what report 2 uses"), ("Find what report 2 uses", []))
+        w = World(FakePlanner(second=["1. Go on (uses report 1, 2)\n2. (uses report 1)", "1. Go on (uses report 1)"]), n=2, max_lines=3)
+        (a, b), (c, d) = w.group
+        self.assertEqual((a.rounds[1].lines, a.rounds[1].uses, a.rounds[1].meta["invalid_uses"]), (["Go on"], [(0,)], 1))
+        self.assertEqual((d.rounds[1].uses, d.rounds[1].meta["invalid_uses"]), ([()], 1))       # plan B's report was discarded
+
+    def test_forced_report_and_malformed_first_plan(self):
+        class Stubborn(FakeWorker):
+            def answer(self, p):
+                return "<search>Oscars</search>" if "Hand in your <report> now" not in p else "nothing found"
+        w = World(FakePlanner(first=["DONE"], second=["DONE"]), n=1)
+        self.assertEqual(w.group[0][0].rounds[0].lines, [PR.CONTROL_SUBTASK])        # DONE is not possible in the first round
+        self.assertTrue(w.group[0][0].rounds[0].meta["fallback"])
+        b = T.Block("Search")
+        T.run_workers([(QUESTION, b)], T.Role(Stubborn()), StaticTools(DOCS), w.cfg, "corpus")
+        self.assertEqual([s.kind for s in b.steps], ["search", "search", "report"])
+        self.assertEqual(b.status, E.UNSUPPORTED)
 
     def test_parsers(self):
         self.assertEqual(T.parse_plan("<think>hm 1. no</think>\n1) A\n 2.  B  c\nnote\n3. C", 2), ["A", "B c"])
@@ -172,183 +241,152 @@ class TeamTest(unittest.TestCase):
         self.assertIsNone(T.extract_answer("no tag"))
         self.assertEqual(PR.render_plan(["A", "B"]), "1. A\n2. B")
         self.assertEqual(PR.answer_completion(" 3 "), "<answer>3</answer>")
-
-
-class CreditTest(unittest.TestCase):
-    def run_credit(self, **kw):
-        model, cfg = FakeModel(), make_cfg(**kw)
-        group = rollout_group(model, cfg)
-        state = CR.CreditState(cfg)
-        state.beta.add([[0.0, 1.0]], [[0.0, 1.0]])          # history that gives beta = 1
-        ps, vs, info = CR.assign_credit([group], model, cfg, state, update=5, source="corpus")
-        return model, cfg, group, state, ps, vs, info
-
-    def test_scores_and_contributions(self):
-        _, _, (a, b, c), _, _, _, info = self.run_credit()
-        self.assertAlmostEqual(a.score, 0.9)
-        self.assertAlmostEqual(b.score, 0.5)
-        self.assertAlmostEqual(c.score, 0.5)                 # the fabricated report is not shown
-        self.assertAlmostEqual(a.blocks[0].contribution, 0.4)
-        self.assertAlmostEqual(a.blocks[1].contribution, 0.4)
-        self.assertAlmostEqual(b.blocks[1].contribution, 0.0)   # verified but useless
-        self.assertAlmostEqual(c.blocks[0].contribution, 0.0)   # discarded
-        self.assertEqual(info["status"][E.FABRICATED], 1)
-
-    def test_worker_step_credit(self):
-        _, cfg, (a, b, c), _, ps, vs, info = self.run_credit()
-        nolan = a.blocks[0]
-        self.assertEqual(nolan.readings, [0.2, 0.35, 0.35])
-        last = 0.0 + 0.95 * 0.2 * (0.4 - 0.35)
-        self.assertAlmostEqual(nolan.advantages[1], last)
-        self.assertAlmostEqual(nolan.advantages[0], 0.15 + 0.95 * last)   # the search that found the page
-        # a Worker on a useless line is not blamed: its reading was 0 from the start
-        self.assertTrue(all(abs(x) < 1e-12 for x in b.blocks[1].advantages))
-        # the Worker that invented a quote: its report is discarded (hand-off value 0) and it is credited with
-        # the minimum contribution at full weight
-        fake = c.blocks[0]
-        self.assertEqual(fake.readings, [0.2, 0.35, 0.0])
-        self.assertAlmostEqual(fake.advantages[1], (0.0 - 0.35) + 0.95 * (-1.0 - 0.0))
-        self.assertAlmostEqual(fake.advantages[0], 0.15 + 0.95 * fake.advantages[1])
-        self.assertLess(max(fake.advantages), -1.0)
-        # one policy sample per Worker step, one reading target per reading
-        workers = [s for s in ps if s.role == "worker"]
-        self.assertEqual(len(workers), 12)                   # 6 Workers x 2 steps
-        self.assertEqual(len(vs), 6 * 3)                     # 6 Workers x 3 readings
-        scale = info["worker_scale"]
-        self.assertAlmostEqual(workers[0].advantage * scale, nolan.advantages[0])
-        # reading targets: the hand-off reading is regressed on the actual contribution
-        self.assertAlmostEqual(vs[2].target, 0.4)
-
-    def test_planner_credit_removes_worker_luck(self):
-        _, cfg, (a, b, c), state, ps, vs, info = self.run_credit()
-        self.assertEqual(info["beta"], 1.0)
-        # corrected scores: a: 0.9 - (0.15 + 0.15) = 0.60;  b: 0.5 - (0.15 + 0) = 0.35;
-        # c: 0.5 - ((0 - 0.2) + 0.15) = 0.55: the Worker's failure is charged to the Worker, not to the plan
-        y = [0.60, 0.35, 0.55]
-        credit = PC.group_relative(y)
-        scale = info["planner_scale"]
-        planners = {s.completion: s.advantage for s in ps if s.role == "planner"}
-        self.assertEqual(set(planners), set(PLANS))
-        for text, cr in zip(PLANS, credit):
-            self.assertAlmostEqual(planners[text] * scale, cr)
-        # raw scores would rank c with b; after the correction c is close to a (same plan, unlucky execution)
-        self.assertGreater(planners[PLANS[2]], planners[PLANS[1]])
-        # the history for the next update now holds this batch
-        self.assertEqual(state.beta.seen, 2)
-
-    def test_beta_is_zero_during_warmup(self):
-        model, cfg = FakeModel(), make_cfg(beta_warmup=8)
-        group = rollout_group(model, cfg)
-        ps, vs, info = CR.assign_credit([group], model, cfg, CR.CreditState(cfg), update=0, source="corpus")
-        self.assertEqual(info["beta"], 0.0)
-        planners = {s.completion: s.advantage for s in ps if s.role == "planner"}
-        credit = PC.group_relative([0.9, 0.5, 0.5])
-        for text, cr in zip(PLANS, credit):
-            self.assertAlmostEqual(planners[text] * info["planner_scale"], cr)
-
-    def test_sibling_swaps(self):
-        model, cfg, group, state, ps, vs, info = self.run_credit(n_swaps=200)
-        self.assertGreater(info["swap"]["accept_rate"], 0.5)
-        self.assertGreater(info["swap"]["distinct_states"], 3)
-        planners = {s.completion: s.advantage for s in ps if s.role == "planner"}
-        # credit now also lands on recombined plans that were never executed as such
-        self.assertIn("1. Nolan born (guess)\n2. Oscars awarded", planners)
-        self.assertGreater(info["pairing_rereads"], 0)       # readings re-read under recombined plans
-        # no search was re-run and nothing was generated for the swaps
-        self.assertEqual(model.n_plans, 3)
-        # plans with both useful lines end above plans with the useless line
-        self.assertGreater(planners["1. Nolan born\n2. Villeneuve born"], planners["1. Nolan born\n2. Oscars awarded"])
-        # credits over all recombined plans still sum to zero (group-relative in every state)
-        self.assertAlmostEqual(sum(planners.values()), 0.0, places=6)
-
-    def test_training_uses_the_sampled_tokens(self):
-        extra = reply("Plan:\n1. Nolan born\n2. Oscars awarded")                    # text around the lines
-        cut = reply("1. Nolan born (guess)\n2. Villeneuve born", stopped=False)      # length limit: no end token
-        other = Generated(PLANS[0], (7, 8, 9, END), True)                           # same text, split differently
-        plans = [PLANS[0], PLANS[1], extra, cut, other]
-        model, cfg = FakeModel(plans), make_cfg(n_swaps=300, plans_per_question=5)
-        group = rollout_group(model, cfg, 5)
-        long_step = group[0].blocks[0].steps[1]
-        long_step.completion = reply(str(long_step.completion), stopped=False)
-        ps, _, info = CR.assign_credit([group], model, cfg, CR.CreditState(cfg), update=5, source="corpus")
-        self.assertEqual([r.canonical for r in group], [True, True, False, False, False])
-        self.assertEqual((info["swap"]["frozen"], info["plans_cut"], info["worker_steps_cut"]), (3, 1, 1))
-        planner = [s for s in ps if s.role == "planner"]
-        tokens = [s.tokens for s in planner]
-        self.assertEqual(len(tokens), len(set(tokens)))
-        for raw in (extra, cut, other):                      # trained exactly as sampled
-            self.assertIn(raw.token_ids, tokens)
-            self.assertNotIn(raw.token_ids, model.scored)    # and never part of a swap
-        self.assertNotIn(toks(str(cut)), tokens)             # no end token is invented for the plan that was cut
-        self.assertEqual({t for t in tokens} - {extra.token_ids, cut.token_ids, other.token_ids}, set(model.scored))
-        workers = [s for s in ps if s.role == "worker"]
-        self.assertEqual(workers[1].tokens, toks(str(long_step.completion), stop=False))
-        self.assertTrue(all(s.tokens[-1] == END for s in workers[2:]))
-
-    def test_separate_planner_model(self):
-        class Planner(FakeModel):                # another tokenizer, and it must never be asked for a reading or a team score
-            @staticmethod
-            def completion_ids(text):
-                return tuple(1000 + ord(ch) for ch in text) + (END,)
-
-            def generate(self, prompts, max_new, greedy=False):
-                return [Generated(str(g), self.completion_ids(str(g)), True) for g in super().generate(prompts, max_new, greedy)]
-
-            def logprob(self, prompts, completions):
-                raise AssertionError("the team score belongs to the aggregator's model")
-
-            def read(self, contexts):
-                raise AssertionError("the readings belong to the workers' model")
-
-            def chat(self, messages):
-                return "P:" + super().chat(messages)
-
-        class Worker(FakeModel):
-            def sample_logprob(self, prompts, token_ids):
-                raise AssertionError("plans are scored by the planner's model")
-
-        planner, worker, cfg = Planner(), Worker(), make_cfg(n_swaps=200)
-        group = [T.Rollout("q1", QUESTION, "3") for _ in range(3)]
-        T.run_team(group, planner.generate, planner.chat, StaticTools(DOCS), cfg, source="corpus",
-                   worker_generate=worker.generate, worker_chat=worker.chat)
-        ps, vs, info = CR.assign_credit([group], worker, cfg, CR.CreditState(cfg), update=5, source="corpus", planner=planner)
-        self.assertEqual(info["plan_canonical"], 1.0)
-        self.assertGreater(info["swap"]["accept_rate"], 0.5)
-        for s in ps:
-            self.assertEqual(s.prompt.startswith("P:"), s.role == "planner")
-            self.assertEqual(s.tokens[0] >= 1000, s.role == "planner")        # tokens of the model that is trained on them
-        self.assertTrue(vs and not any(v.context.startswith("P:") for v in vs))
-
-    def test_a_plan_longer_than_the_limit_is_never_entered(self):
-        model, cfg = FakeModel(["1. Nolan born in which year\n2. Oscars", "1. Nolan\n2. Villeneuve born when"]), None
-        cfg = make_cfg(n_swaps=200, plans_per_question=2, max_new_planner=39)
-        group = rollout_group(model, cfg, 2)
-        ps, _, info = CR.assign_credit([group], model, cfg, CR.CreditState(cfg), update=5, source="corpus")
-        self.assertTrue(all(r.canonical for r in group))
-        self.assertGreater(max(len(t) for t in model.scored), 39)
-        self.assertLessEqual(max(len(s.tokens) for s in ps if s.role == "planner"), 39)
-
-    def test_generation_records(self):
         self.assertEqual(cut_at_stop([5, 6, 2, 9, 9], [2, 9]), ((5, 6, 2), True))
         self.assertEqual(cut_at_stop([5, 6, 7], [2, 9]), ((5, 6, 7), False))
         with self.assertRaises(TypeError):
             sampled_tokens("plain text has no sampled tokens")
 
-    def test_ablation_modes(self):
-        _, _, (a, b, c), _, ps, vs, info = self.run_credit(planner_credit="shared", worker_credit="shared")
-        self.assertEqual(vs, [])                             # no reading is used, so none is trained
-        team = PC.group_relative([0.9, 0.5, 0.5])
-        self.assertAlmostEqual(a.blocks[0].advantages[0], team[0])     # every step gets the team number
-        self.assertAlmostEqual(c.blocks[0].advantages[1], team[2])
-        planners = {s.completion: s.advantage for s in ps if s.role == "planner"}
-        self.assertAlmostEqual(planners[PLANS[1]], planners[PLANS[2]])   # b and c cannot be told apart
-        _, _, (a, b, c), _, ps, vs, info = self.run_credit(worker_credit="report")
-        self.assertEqual(len(set(a.blocks[0].advantages)), 1)          # one number per report
-        self.assertEqual(len(vs), 18)                                   # readings still feed the Planner credit
+    def test_single_round(self):
+        w = World(rounds=1, branches=1)
+        self.assertEqual([[len(r.rounds) for r in f] for f in w.group], [[1], [1]])
+        self.assertNotIn("two rounds", w.planner.prompts[0])
+        self.assertEqual(w.group[0][0].answer_text, w.group[0][0].first_answer)
+        ps, _, info, _ = w.credit()
+        planner = [s for s in ps if s.role == "planner"]
+        self.assertEqual([s.completion for s in planner], FIRST)
+        self.assertAlmostEqual(planner[0].advantage * info["planner_scale"], 0.09)
+        self.assertNotIn("second_round", info)
+
+
+class CreditTest(unittest.TestCase):
+    def planner_credits(self, ps, info, branches=2):
+        """What the Planner wrote -> its credit, with the scale and the sampling weights taken out again."""
+        rows = [s for s in ps if s.role == "planner"]
+        weights = [1.0 if s.completion in FIRST else 1.0 / branches for s in rows]
+        norm = sum(weights) / len(weights)
+        return {s.completion: s.advantage * info["planner_scale"] * norm / w for s, w in zip(rows, weights)}
+
+    def close(self, got, want):
+        self.assertEqual(sorted(got), sorted(want))
+        for k in want:
+            self.assertAlmostEqual(got[k], want[k], msg=k)
+
+    def test_the_example(self):
+        w = World()
+        ps, _, info, _ = w.credit()
+        self.assertEqual([[round(r.score, 6) for r in f] for f in w.group], [[0.80, 0.10], [0.01, 0.10]])
+        self.assertEqual([round(f[0].first_score, 6) for f in w.group], [0.10, 0.01])
+        self.close(self.planner_credits(ps, info), {FIRST[0]: 0.395, FIRST[1]: -0.395, SECOND[0]: 0.70, SECOND[1]: -0.70,
+                                                    SECOND[2]: -0.09, SECOND[3]: 0.09})
+        (a, b), (c, d) = w.group
+        # the film is worth what the second round makes of it: ((0.80 - 0.01) + (0.10 - 0.01)) / 2
+        self.assertAlmostEqual(a.rounds[0].blocks[0].contribution, 0.44)
+        self.assertAlmostEqual(a.rounds[1].blocks[0].contribution, 0.70)
+        self.assertEqual((b.rounds[1].blocks[0].contribution, c.rounds[0].blocks[0].contribution), (0.0, 0.0))    # discarded
+        self.assertAlmostEqual(d.rounds[1].blocks[0].contribution, 0.09)
+        self.assertEqual((info["second_round"]["uses"], info["second_round"]["same_outcome"]), (0.25, 0.0))
+        self.assertAlmostEqual(info["score_mean"], (0.80 + 0.10 + 0.01 + 0.10) / 4)
+
+    def test_removing_the_report_alone_underrates_groundwork(self):
+        w = World(remove_dependents=False)
+        w.credit()
+        self.assertAlmostEqual(w.group[0][0].rounds[0].blocks[0].contribution, ((0.80 - 0.75) + (0.10 - 0.01)) / 2)
+        self.assertAlmostEqual(w.group[0][0].rounds[1].blocks[0].contribution, 0.70)
+
+    def test_first_round_judged_by_its_own_score(self):
+        ps, _, info, _ = World(first_round_score="stop").credit()
+        got = self.planner_credits(ps, info)
+        self.assertAlmostEqual(got[FIRST[0]], 0.09)
+        self.assertAlmostEqual(got[SECOND[0]], 0.70)
+
+    def test_without_branching(self):
+        w = World(FakePlanner(second=SECOND[:1] + SECOND[2:3]), branches=1)
+        ps, _, info, _ = w.credit()
+        self.close(self.planner_credits(ps, info, branches=1), {FIRST[0]: 0.79, FIRST[1]: -0.79, SECOND[0]: 0.70, SECOND[2]: 0.0})
+
+    def test_the_luck_of_the_workers_is_removed(self):
+        w = World()
+        ps, _, info, state = w.credit(beta=1.0)
+        self.assertEqual(info["beta"], 1.0)
+        # reading differences: +0.3 for a Worker that found its page, 0 - 0.2 for one whose report was discarded
+        ya, yb = 0.45 - (0.3 + (0.3 - 0.2) / 2), 0.055 - (-0.2 + (-0.2 + 0.3) / 2)
+        self.close(self.planner_credits(ps, info), {
+            FIRST[0]: ya - yb, FIRST[1]: yb - ya, SECOND[0]: (0.80 - 0.3) - (0.10 + 0.2), SECOND[1]: (0.10 + 0.2) - (0.80 - 0.3),
+            SECOND[2]: (0.01 + 0.2) - (0.10 - 0.3), SECOND[3]: (0.10 - 0.3) - (0.01 + 0.2)})
+        self.assertEqual(state.beta.seen, 2)                             # this batch is history for the next update
+        sd, dd = state.beta.hist[-1]
+        d = [0.35, -0.15]
+        self.assertAlmostEqual(dd, sum((x - 0.1) ** 2 for x in d))
+        self.assertAlmostEqual(sd, (0.45 - 0.2525) * (d[0] - 0.1) + (0.055 - 0.2525) * (d[1] - 0.1))
+        # one drift check per round: 2 first-round subtasks, 4 second-round subtasks
+        self.assertEqual([len(c.hist[-1]) for c in state.calib], [2, 4])
+        other = CR.CreditState(w.cfg)
+        other.load_state(state.state())
+        self.assertEqual(other.state(), state.state())
+
+    def test_worker_step_credit_and_reading_targets(self):
+        w = World()
+        ps, vs, info, _ = w.credit()
+        film = w.group[0][0].rounds[0].blocks[0]
+        self.assertEqual(film.readings, [0.2, 0.2, 0.5, 0.5])
+        last = 0.95 * 0.2 * (0.44 - 0.5)                                 # search 0, open +0.3, report 0, then the small tail
+        self.assertAlmostEqual(film.advantages[2], last)
+        self.assertAlmostEqual(film.advantages[1], 0.3 + 0.95 * last)
+        self.assertAlmostEqual(film.advantages[0], 0.95 * film.advantages[1])
+        workers = [s for s in ps if s.role == "worker"]
+        self.assertEqual((len(workers), len(vs)), (15, 15 + 6))          # one sample per step, one target per reading
+        self.assertAlmostEqual(vs[3].target, 0.44)                       # the hand-off reading is regressed on the contribution
+        # a second-round step counts half as much as a first-round step (B = 2)
+        city = w.group[0][0].rounds[1].blocks[0]
+        ratio = lambda s, a: s.advantage / a  # noqa: E731
+        i = next(i for i, s in enumerate(workers) if s.prompt == city.steps[1].prompt)
+        self.assertAlmostEqual(ratio(workers[i], city.advantages[1]) / ratio(workers[1], film.advantages[1]), 0.5)
+
+    def test_a_fabricated_quote_gets_the_minimum_contribution(self):
+        w = World(FakePlanner(first=["1. Which film (guess)", FIRST[1]], second=["DONE"]))
+        ps, _, info, _ = w.credit()
+        b = w.group[0][0].rounds[0].blocks[0]
+        self.assertEqual((b.status, b.contribution, b.readings), (E.FABRICATED, 0.0, [0.2, 0.0]))
+        self.assertAlmostEqual(b.advantages[0], (0.0 - 0.2) + 0.95 * (-1.0 - 0.0))
+        self.assertEqual(info["status"][E.FABRICATED], 1)
+        self.assertTrue(all(abs(a) < 1e-12 for a in self.planner_credits(ps, info).values()))     # nobody found anything
+
+    def test_shared_reward_ablation(self):
+        w = World(planner_credit="shared", worker_credit="shared")
+        ps, vs, info, _ = w.credit(beta=1.0)
+        self.assertEqual((vs, info["beta"]), ([], 0.0))                  # no reading is used, so none is trained
+        team = PC.group_relative([0.80, 0.10, 0.01, 0.10])
+        (a, b), (c, d) = w.group
+        self.close(self.planner_credits(ps, info), {FIRST[0]: (team[0] + team[1]) / 2, FIRST[1]: (team[2] + team[3]) / 2,
+                                                    **dict(zip(SECOND, team))})
+        self.assertAlmostEqual(a.rounds[1].blocks[0].advantages[0], team[0])
+        self.assertAlmostEqual(a.rounds[0].blocks[0].advantages[2], (team[0] + team[1]) / 2)
+        w = World(worker_credit="report")
+        _, vs, _, _ = w.credit()
+        self.assertEqual(len(set(w.group[0][0].rounds[0].blocks[0].advantages)), 1)               # one number per report
+        self.assertEqual(len(vs), 21)                                    # the readings still feed the Planner credit
+
+    def test_training_uses_the_sampled_tokens_of_the_right_model(self):
+        cut = reply("1. Search the question itself", stopped=False)
+        odd = Generated(FIRST[0], (7, 8, 9, END), True)                  # the same text, split differently
+        w = World(FakePlanner(first=[odd, cut], second=["DONE"]))
+        ps, vs, info, _ = w.credit()
+        planner = [s for s in ps if s.role == "planner"]
+        self.assertEqual([s.tokens for s in planner[:4]], [odd.token_ids, toks("DONE"), toks("DONE"), cut.token_ids])
+        self.assertNotIn(END, planner[3].tokens)                         # no end token is invented for the plan that was cut
+        self.assertEqual(info["plans_cut"], 1)
+        self.assertEqual({(s.role, s.prompt[:2]) for s in ps}, {("planner", "P:"), ("worker", "W:")})
+        self.assertEqual({v.context[:2] for v in vs}, {"W:"})
+
+    def test_the_aggregator_reads_every_set_of_reports_once(self):
+        w = World()
+        _, _, info, _ = w.credit()
+        # sets: {}, {film}, {film, city}, {film of round 2}; leaving film and city out gives {} again
+        self.assertEqual(info["aggregator_passes"], 4)
 
 
 class UpdateRoutingTest(unittest.TestCase):
-    def test_each_model_is_updated_on_the_samples_of_its_own_roles(self):
+    def test_each_model_is_updated_on_the_samples_of_its_own_role(self):
         class Model:
             def __init__(self, fails=False):
                 self.fails = fails
@@ -359,30 +397,34 @@ class UpdateRoutingTest(unittest.TestCase):
                     raise FloatingPointError("non-finite loss")
                 return {"policy_steps": len(samples)}
         ps = [CR.PolicySample("p", "t", (1,), a, role) for a, role in ((1.0, "planner"), (2.0, "worker"), (3.0, "worker"))]
-        vs, cfg = [CR.ValueSample("c", 0.5)], make_cfg()
-        planner, worker, shared = Model(), Model(fails=True), Model()
-        out = TR.update_models({"planner": planner, "worker": worker}, ps, vs, cfg)
+        planner, worker = Model(), Model(fails=True)
+        out = TR.update_models({"planner": planner, "worker": worker}, ps, [CR.ValueSample("c", 0.5)], make_cfg())
         self.assertEqual((planner.got, worker.got), (([1.0], [], 2), ([2.0, 3.0], [0.5], 2)))
         self.assertEqual(out["planner"], {"policy_steps": 1})          # the other model keeps its update
         self.assertIn("non-finite", out["worker"]["failed"])
-        TR.update_models({"shared": shared}, ps, vs, cfg)
-        self.assertEqual(shared.got, ([1.0, 2.0, 3.0], [0.5], 2))
 
 
 class InferenceTest(unittest.TestCase):
-    def test_prune_and_control(self):
-        model, cfg = FakeModel(), make_cfg()
-        rs = [T.Rollout("q1", QUESTION, "3") for _ in range(3)]
-        T.run_planner(rs, model.generate, model.chat, cfg, "corpus")
-        EV.prune(rs, model, cfg, "corpus", threshold=0.1)
-        self.assertEqual([[b.pruned for b in r.blocks] for r in rs], [[False, False], [False, True], [False, False]])
-        T.run_workers([(r, k) for r in rs for k in range(2)], model.generate, model.chat, StaticTools(DOCS), cfg, "corpus")
-        self.assertEqual(rs[1].blocks[1].steps, [])          # the pruned Worker never ran
-        self.assertEqual(len(rs[1].reports()), 1)
-        r = T.Rollout("q1", QUESTION, "3")
-        T.control_plan(r, 3)                                  # same number of Workers, each on the whole question
-        self.assertEqual(r.lines, [PR.CONTROL_SUBTASK] * 3)
-        self.assertTrue(r.meta["control"])
+    def test_prune_in_both_rounds(self):
+        class Reader(FakeWorker):
+            def read(self, contexts):
+                return [0.05 if "question itself" in self.subtask(c) else 0.3 for c in contexts]
+        planner = FakePlanner(first=[FIRST[0] + "\n2. Search the question itself"], second=["1. Search the question itself\n2. Go on"])
+        reader = Reader()
+        w = World(planner, n=1, branches=1, greedy=True, on_plan=lambda rs, t: EV.prune(rs, t, reader, make_cfg(), "corpus", 0.1))
+        r = w.group[0][0]
+        self.assertEqual([[b.pruned for b in rd.blocks] for rd in r.rounds], [[False, True], [True, False]])
+        self.assertEqual(r.rounds[0].blocks[1].steps, [])                # the pruned Worker never ran
+        self.assertIn("Report 2 (subtask: Search the question itself): not carried out", r.rounds[1].prompt)
+        r.rounds.append(T.Round(done=True))
+        EV.prune([r], 2, reader, make_cfg(), "corpus", 0.1)              # nothing to prune after DONE
+
+    def test_control(self):
+        w = World(FakePlanner(first=["1. A\n2. B"], second=["1. C (uses report 1)"]), n=1, branches=1,
+                  on_plan=lambda rs, t: [T.control_round(r.rounds[t]) for r in rs])
+        r = w.group[0][0]                                                # as many Workers as planned, each on the whole question
+        self.assertEqual([rd.lines for rd in r.rounds], [[PR.CONTROL_SUBTASK] * 2, [PR.CONTROL_SUBTASK]])
+        self.assertTrue(all(rd.meta["control"] for rd in r.rounds))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,5 @@
+{
+  "_comment": "One continuation per first round, G = 8: a second-round plan is compared with stopping after the first round.",
+  "plans_per_question": 8,
+  "branches": 1
+}

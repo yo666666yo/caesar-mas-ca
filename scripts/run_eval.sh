@@ -3,17 +3,18 @@
 #   qwen3           Planner $MODEL          Workers $MODEL
 #   wideseek        Planner $WIDESEEK       Workers $MODEL          the team our training starts from
 #   ours            Planner $OURS/planner   Workers $OURS/worker    the same team after our training
-# The Aggregator is always played by the model of the Workers. Two more teams replace one role at a time (role table):
+# Every team works in at most two rounds and is answered by the same frozen Aggregator, $MODEL. Two more teams replace one
+# role at a time (role table):
 #   ours_planner    Planner $OURS/planner   Workers $MODEL
 #   ours_worker     Planner $WIDESEEK       Workers $OURS/worker
-# Every Planner writes the plan directly, as in our training. One more team, for the appendix, lets WideSeek-R1-4b think:
-#   wideseek_think  as wideseek, thinking on, up to 1024 tokens for thinking and plan
-#   MODEL=<Qwen3-4B-Instruct-2507> WIDESEEK=<WideSeek-R1-4b> OURS=<runs/caesar_s1/final_model> \
+# Every Planner writes its plans directly, as in our training. One more team, for the appendix, lets WideSeek-R1-4b think:
+#   wideseek_think  as wideseek, thinking on, up to 1024 tokens for thinking and plan, in each round
+#   MODEL=<Qwen3-4B-Instruct-2507> WIDESEEK=<WideSeek-R1-4b> OURS=<runs/rolepo_s1/final_model> \
 #   GAIA=<metadata.parquet> BC_CSV=<browse_comp_test_set.csv> BCP=<browsecomp-plus dir> CACHE=<shared cache dir> \
 #   bash scripts/run_eval.sh <gpu>
 # Keys: TAVILY_API_KEY and DEEPSEEK_API_KEY in the environment (or *_KEY_FILE, see scripts/env.sh).
 # Optional: SYSTEMS (default "qwen3 wideseek ours"), BENCHES (default "gaia browsecomp"),
-#           MODES (default "decompose control"), EXTRA (more arguments).
+#           MODES (default "decompose control"), EXTRA (more arguments, e.g. "--config configs/ablations/single_round.json").
 set -u
 . "$(dirname "$0")/env.sh"
 need MODEL CACHE TAVILY_API_KEY DEEPSEEK_API_KEY
@@ -51,8 +52,8 @@ for bench in $BENCHES; do
       out="$RESULTS/${bench}_${system}_${mode}"
       [ -e "$out/result.json" ] && continue
       echo "[$(date -u +%FT%TZ)] $bench $system $mode"
-      CUDA_VISIBLE_DEVICES=$GPU $PY -m caesar.evaluate $data --planner-model "$planner" --worker-model "$worker" \
-        --mode "$mode" --search tavily --cache "$CACHE" --judge deepseek --out "$out" $flags $EXTRA \
+      CUDA_VISIBLE_DEVICES=$GPU $PY -m rolepo.evaluate $data --planner-model "$planner" --worker-model "$worker" \
+        --aggregator-model "$MODEL" --mode "$mode" --search tavily --cache "$CACHE" --judge deepseek --out "$out" $flags $EXTRA \
         > "$out.out" 2>&1 || echo "FAILED: see $out.out" >&2
     done
   done

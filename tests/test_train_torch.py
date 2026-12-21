@@ -1,10 +1,10 @@
-"""Training and evaluation end to end on CPU with two tiny randomly initialised Qwen3 models (about 20 seconds, no
-download): the Planner and the Workers start from different models, as in the real run.
+"""Training and evaluation end to end on CPU with tiny randomly initialised Qwen3 models (about 20 seconds, no download): the
+Planner and the Workers start from different models and the Aggregator is a frozen copy of the second one, as in the real run.
 
     python -m unittest tests.test_train_torch -v
 
 The models are far too small to write plans, so generate() returns scripted replies with the tokens these replies have.
-Everything else is real: BM25 search, team score, readings, swaps, both updates, saving, resuming and evaluation.
+Everything else is real: BM25 search, two rounds, team score, readings, both updates, saving, resuming and evaluation.
 Skipped when torch, transformers, bm25s or pyarrow is not installed.
 """
 from __future__ import annotations
@@ -43,7 +43,7 @@ def tiny_qwen(directory: str, seed: int) -> None:
     from tokenizers.pre_tokenizers import WhitespaceSplit
     from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 
-    words = sorted({w for _, t in DOCS for w in t.split()} | set("1. 2. 3. 4. find birth year of search films by".split())
+    words = sorted({w for _, t in DOCS for w in t.split()} | set("1. 2. 3. 4. find birth year of search films by DONE (uses report 1)".split())
                    | {"<answer>{}</answer>".format(y) for y in PEOPLE.values()} | {"<report>", "</report>", "Evidence:"})
     tk = Tokenizer(WordLevel({w: i for i, w in enumerate(SPECIALS + words)}, unk_token="<unk>"))
     tk.pre_tokenizer = WhitespaceSplit()
@@ -59,17 +59,20 @@ def tiny_qwen(directory: str, seed: int) -> None:
 
 
 def scripted(policy, prompts, max_new, greedy=False):
-    """Replies in the format the prompts ask for; which lines a plan has depends only on torch's seed."""
-    from caesar.generation import Generated
+    """Replies in the format the prompts ask for; what a plan says depends only on torch's seed."""
+    from rolepo.generation import Generated
 
     out = []
     for p in prompts:
         if "You lead a research team" in p:
-            names = [n for n in PEOPLE if n in p.split("Question:")[-1]]
+            names = [n for n in PEOPLE if n in re.search(r"Question:\s*([^<]*)", p).group(1)]
             pool = ["find birth year of {}".format(n) for n in names] + ["search films by {}".format(names[0])]
             order = [0, 1, 2] if greedy else torch.randperm(3).tolist()
-            lines = [pool[i] for i in order][:2 if greedy else int(torch.randint(1, 4, (1,)))]
-            text = "\n".join("{}. {}".format(i + 1, s) for i, s in enumerate(lines))
+            if "The first round is over." in p:             # DONE, or one more look that continues report 1
+                text = "1. {} (uses report 1)".format(pool[order[0]]) if greedy or torch.rand(1) < 0.7 else "DONE"
+            else:
+                lines = [pool[i] for i in order][:2 if greedy else int(torch.randint(1, 4, (1,)))]
+                text = "\n".join("{}. {}".format(i + 1, s) for i, s in enumerate(lines))
         elif "You write the team's final answer" in p:
             text = "<answer>1970</answer>"
         elif "Search results:" not in p:
@@ -86,7 +89,7 @@ def scripted(policy, prompts, max_new, greedy=False):
 class TrainTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from caesar.tools import build_bm25
+        from rolepo.tools import build_bm25
 
         cls.tmp = tempfile.TemporaryDirectory()
         d = cls.d = Path(cls.tmp.name)
@@ -108,7 +111,7 @@ class TrainTest(unittest.TestCase):
         cls.tmp.cleanup()
 
     def run_main(self, module, *args):
-        from caesar.policy import Policy
+        from rolepo.policy import Policy
 
         out = io.StringIO()
         with patch.object(Policy, "generate", scripted), patch.object(sys, "argv", [module.__name__, *args]), \
@@ -117,12 +120,12 @@ class TrainTest(unittest.TestCase):
         return out.getvalue()
 
     def train(self, out, *more, updates=3):
-        from caesar import train
+        from rolepo import train
 
         args = ["--worker-model", str(self.d / "base"), "--out", str(self.d / out), "--seed", "1", "--device", "cpu",
                 "--train-kind", "jsonl", "--train-data", str(self.d / "train.jsonl"), "--dev-data", str(self.d / "dev.jsonl"),
                 "--search", "bm25", "--index", str(self.d / "index")]
-        settings = dict(updates=updates, questions_per_update=2, plans_per_question=3, n_swaps=12, top_k=0, warmup_updates=0,
+        settings = dict(updates=updates, questions_per_update=2, plans_per_question=3, branches=2, top_k=0, warmup_updates=0,
                         beta_warmup=1, drift_min_count=4, save_every=1, gen_tokens=20000, lr=1e-3)
         for k, v in settings.items():
             args += ["--set", "{}={}".format(k, v)]
@@ -139,8 +142,8 @@ class TrainTest(unittest.TestCase):
     def log(self, out):
         return [json.loads(l) for l in (self.d / out / "log.jsonl").read_text().splitlines()]
 
-    def test_two_models_resume_and_evaluation(self):
-        from caesar import credit, evaluate
+    def test_two_rounds_resume_and_evaluation(self):
+        from rolepo import credit, evaluate
 
         two = ["--planner-model", str(self.d / "wideseek")]
         self.train("full", *two)
@@ -154,8 +157,13 @@ class TrainTest(unittest.TestCase):
             self.assertEqual(r["update_info"]["planner"]["policy_steps"] > 0, True)
             self.assertEqual(r["update_info"]["planner"]["value_rows"], 0)        # the readings belong to the Workers
             self.assertGreater(r["update_info"]["worker"]["value_rows"], 0)
-            self.assertEqual(r["credit"]["plan_canonical"], 1.0)
-        self.assertGreater(max(r["credit"]["swap"]["accept_rate"] for r in rows), 0)
+            self.assertEqual((r["credit"]["planner_samples"], r["credit"]["second_round"]["malformed"]), (2 * (3 + 3 * 2), 0.0))
+            self.assertTrue(all(r["gen_tokens"][role] > 0 for role in ("planner", "worker", "aggregator")))
+        self.assertGreater(max(r["credit"]["second_round"]["uses"] for r in rows), 0)
+        self.assertEqual(sorted(p.name for p in (self.d / "full" / "final_model").iterdir()), ["planner", "worker"])
+        samples = [json.loads(l) for l in (self.d / "full" / "samples.jsonl").read_text().splitlines()]
+        self.assertEqual([(s["update"], s["branch"], len(s["rounds"])) for s in samples], [(0, 0, 2), (0, 1, 2)])
+        self.assertEqual(samples[0]["rounds"][0], samples[1]["rounds"][0])          # the continuations share the first round
         # each role continues from its own model
         planner, worker = self.weights("full", "final_model", "planner"), self.weights("full", "final_model", "worker")
         self.assertFalse(self.same(planner, self.weights("wideseek")))
@@ -184,19 +192,29 @@ class TrainTest(unittest.TestCase):
         for name, worker_dir in (("ours", self.d / "full" / "final_model" / "worker"), ("planner_only", self.d / "base")):
             self.run_main(evaluate, "--bench", "jsonl", "--data", str(self.d / "dev.jsonl"), "--search", "bm25", "--index",
                           str(self.d / "index"), "--judge", "none", "--device", "cpu", "--out", str(self.d / name),
-                          "--planner-model", str(self.d / "full" / "final_model" / "planner"), "--worker-model", str(worker_dir))
+                          "--planner-model", str(self.d / "full" / "final_model" / "planner"), "--worker-model", str(worker_dir),
+                          "--aggregator-model", str(self.d / "base"))
             r = json.loads((self.d / name / "result.json").read_text())
-            self.assertEqual((r["n_questions"], r["greedy_cost"]["reports"]["verified"]), (1, 2))
+            self.assertEqual((r["n_questions"], r["greedy_cost"]["reports"]["verified"]), (1, 3))      # 2 Workers, then 1
+            self.assertEqual(r["greedy_second_round"], {"sent_out": 1.0, "malformed": 0.0, "wrong_to_right": 0, "right_to_wrong": 0})
+            self.assertEqual(r["greedy_first_round_accuracy"], r["greedy_accuracy"])
 
-    def test_shared_model(self):
-        from caesar.policy import Policy
+    def test_the_score_comes_from_the_frozen_aggregator(self):
+        from rolepo.policy import Policy
 
-        self.train("shared", "--shared", updates=1)
-        self.assertEqual(list(self.log("shared")[0]["update_info"]), ["shared"])
-        final = self.d / "shared" / "final_model"
-        self.assertTrue((final / "planner").is_symlink())
-        self.assertTrue(self.same(self.weights("shared", "final_model", "planner"), self.weights("shared", "final_model", "worker")))
-        Policy(str(final / "planner"), device="cpu", trainable=False, top_k=0)
+        with patch.object(Policy, "update", autospec=True, side_effect=Policy.update) as update:
+            self.train("same", "--planner-model", str(self.d / "wideseek"), updates=2)
+        self.assertEqual(len({id(c.args[0]) for c in update.call_args_list}), 2)          # Planner and Workers, nothing else
+        self.train("other", "--planner-model", str(self.d / "wideseek"), "--aggregator-model", str(self.d / "wideseek"), updates=1)
+        same, other = self.log("same")[0]["credit"], self.log("other")[0]["credit"]
+        self.assertEqual(same["lines_mean"], other["lines_mean"])                      # the same rollouts ...
+        self.assertNotAlmostEqual(same["score_mean"], other["score_mean"], places=6)   # ... scored by another Aggregator
+
+    def test_single_round(self):
+        self.train("one", "--planner-model", str(self.d / "wideseek"), "--set", "rounds=1", "--set", "branches=1", updates=1)
+        row = self.log("one")[0]["credit"]
+        self.assertEqual((row["planner_samples"], len(row["lines_mean"])), (2 * 3, 1))
+        self.assertNotIn("second_round", row)
 
     def test_the_planner_model_must_be_named(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

@@ -14,20 +14,23 @@ from typing import Any, Dict, Iterable, Optional
 @dataclass
 class Config:
     # ---- team ------------------------------------------------------------------------------------------------
-    max_lines: int = 4             # K_max: most subtasks (lines) a plan may contain
+    rounds: int = 2                # most rounds of plan and execution (1: the single-round ablation)
+    max_lines: int = 4             # K_max: most subtasks (lines) a plan may contain, in each round
     worker_tool_calls: int = 4     # tool calls a Worker may make; the next step must be its report
     search_topk: int = 3           # results returned per search
     passage_words: int = 120       # words of each search result shown to the Worker
     open_words: int = 400          # words shown when a Worker opens a result
-    max_new_planner: int = 192     # generation budgets (tokens)
+    max_new_planner: int = 192     # generation budgets (tokens): the first-round plan
+    max_new_second_plan: int = 256  # the second-round plan (its lines also carry facts and "(uses report N)")
     max_new_report: int = 320      # every Worker turn (a tool call or the report)
     max_new_answer: int = 64
     # ---- sampling during training rollouts -------------------------------------------------------------------
     temperature: float = 1.0
-    top_k: int = 20                # 0 disables the truncation; swaps and the update use the same distribution
+    top_k: int = 20                # 0 disables the truncation; the update uses the same distribution
     # ---- batch -----------------------------------------------------------------------------------------------
     questions_per_update: int = 8  # P
-    plans_per_question: int = 8    # G: plans the Planner writes per question, each executed once
+    plans_per_question: int = 4    # G: first-round plans per question, each executed once
+    branches: int = 2              # B: second-round plans that continue the same first-round outcome
     updates: int = 90
     # ---- optimisation ----------------------------------------------------------------------------------------
     lr: float = 1e-6
@@ -44,14 +47,16 @@ class Config:
     readout_minus: str = "<|box_end|>"
     readout_scale: float = 1.0     # reading = scale * (logit[plus] - logit[minus])
     # ---- Worker credit ---------------------------------------------------------------------------------------
-    worker_credit: str = "caesar"  # caesar | report (one leave-one-out number per report) | shared (team score)
+    worker_credit: str = "step"    # step | report (one leave-one-out number per report) | shared (team score)
+    remove_dependents: bool = True  # leaving out a first-round report also leaves out the second-round ones that use it
     gae_lambda: float = 0.95
     gamma: float = 1.0
     terminal_weight: float = 0.2   # w: weight of (actual contribution - reading after hand-off)
     c_min: float = -1.0            # contribution recorded for a report with a fabricated quote
     warmup_updates: int = 8        # lambda and w start at 1 (Monte Carlo) and reach their values after this many updates
     # ---- Planner credit --------------------------------------------------------------------------------------
-    planner_credit: str = "caesar"  # caesar | shared (group-relative team score, no correction, no swaps)
+    planner_credit: str = "state"  # state (plans of the same state) | shared (the team score of the trajectory)
+    first_round_score: str = "final"  # final | stop (judge a first-round plan by the score right after the first round)
     use_reading_correction: bool = True
     beta_warmup: int = 8           # updates with beta = 0 before the first fit
     beta_window: int = 16          # past updates used for the least-squares fit of beta and for the drift check
@@ -60,10 +65,6 @@ class Config:
     drift_z: float = 3.0           # a bucket has drifted when |mean reading difference| > z * standard error
     drift_min_count: int = 48      # ... and it holds at least this many subtasks in the window
     beta_shrink: float = 0.5       # beta is multiplied by this while a bucket drifts
-    use_swap: bool = True          # swap same-position (subtask, report) blocks between sibling plans
-    n_swaps: int = 32              # M: Metropolis swap proposals per question
-    joint_prob_weights: bool = True   # False: every valid swap is accepted (ablation)
-    reread_under_pairing: bool = True  # re-read start / hand-off readings with the recombined plan in the suffix
     # ---- inference -------------------------------------------------------------------------------------------
     prune_threshold: Optional[float] = None  # drop a subtask before execution when its start reading is below this
     # ---- bookkeeping -----------------------------------------------------------------------------------------
@@ -90,9 +91,12 @@ class Config:
         return self
 
     def validate(self) -> None:
-        assert self.worker_credit in ("caesar", "report", "shared"), self.worker_credit
-        assert self.planner_credit in ("caesar", "shared"), self.planner_credit
-        assert self.max_lines >= 1 and self.plans_per_question >= 2
+        assert self.worker_credit in ("step", "report", "shared"), self.worker_credit
+        assert self.planner_credit in ("state", "shared"), self.planner_credit
+        assert self.first_round_score in ("final", "stop"), self.first_round_score
+        assert self.max_lines >= 1 and self.plans_per_question >= 2 and self.branches >= 1
+        assert self.rounds in (1, 2), "one or two rounds"
+        assert self.rounds == 2 or self.branches == 1, "a single round has no continuations: set branches to 1"
         assert 0.0 <= self.gae_lambda <= 1.0 and 0.0 <= self.terminal_weight <= 1.0
         assert self.ppo_epochs >= 1 and self.n_buckets >= 1
 
@@ -117,10 +121,10 @@ def load_config(path: Optional[str] = None, overrides: Optional[Iterable[str]] =
             values = json.load(f)
         values.pop("_comment", None)
         cfg.update(values)
+    values = {}
     for item in overrides or []:
         if "=" not in item:
             raise ValueError("--set expects key=value, got {!r}".format(item))
         key, value = item.split("=", 1)
-        cfg.update({key.strip(): parse_value(value)})
-    cfg.validate()
-    return cfg
+        values[key.strip()] = parse_value(value)
+    return cfg.update(values)                   # checked once, after all of them are set

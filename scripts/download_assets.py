@@ -1,10 +1,10 @@
 """Download everything the experiments need from public sources and build the BM25 index.
 
-    python scripts/download_assets.py --root /data/caesar                 # everything
-    python scripts/download_assets.py --root /data/caesar --only base wideseek bcp corpus index     # enough for training
+    python scripts/download_assets.py --root /data/rolepo                 # everything
+    python scripts/download_assets.py --root /data/rolepo --only base wideseek bcp corpus index     # enough for training
 
 Parts (sizes are download sizes)
-    base        Qwen/Qwen3-4B-Instruct-2507 (workers)      8.1 GB   -> <root>/models/Qwen3-4B-Instruct-2507
+    base        Qwen/Qwen3-4B-Instruct-2507 (workers, aggregator)  8.1 GB   -> <root>/models/Qwen3-4B-Instruct-2507
     wideseek    RLinf/WideSeek-R1-4b (planner)             8.1 GB   -> <root>/models/WideSeek-R1-4b
     bcp         Tevatron/browsecomp-plus (questions only)  small    -> <root>/browsecomp-plus/echo_bcp_{train,test}.parquet
     corpus      Tevatron/browsecomp-plus-corpus            1.8 GB   -> <root>/browsecomp-plus/corpus/
@@ -34,7 +34,7 @@ import urllib.request
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from caesar import data as D  # noqa: E402
+from rolepo import data as D  # noqa: E402
 
 PARTS = ["base", "wideseek", "bcp", "corpus", "index", "gaia", "browsecomp"]
 BCP_CANARY = ("BENCHMARK DATA SHOULD NEVER APPEAR AS PLAIN TEXT ONLINE. canary GUID "
@@ -140,7 +140,7 @@ def main():
                     files = glob.glob(at("browsecomp-plus", "corpus", "*.parquet"))
                     if len(files) != 7:
                         raise RuntimeError("corpus incomplete ({} of 7 files); run --only corpus first".format(len(files)))
-                    from caesar.tools import build_bm25
+                    from rolepo.tools import build_bm25
                     build_bm25(at("browsecomp-plus", "corpus"), paths["INDEX"])
             elif part == "gaia":
                 if os.path.exists(paths["GAIA"]):

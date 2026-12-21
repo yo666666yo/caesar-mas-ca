@@ -7,11 +7,11 @@ import os
 import tempfile
 import unittest
 
-from caesar import data as D
-from caesar import evidence as E
-from caesar import judge as J
-from caesar.config import Config, load_config
-from caesar.policy_batches import budget_batches
+from rolepo import data as D
+from rolepo import evidence as E
+from rolepo import judge as J
+from rolepo.config import Config, load_config
+from rolepo.policy_batches import budget_batches
 
 SHOWN = ["Christopher Nolan was born on 30 July 1970 in Westminster, London.",
          "Denis Villeneuve (born October 3, 1967) is a Canadian filmmaker."]
@@ -124,13 +124,13 @@ class JudgeTest(unittest.TestCase):
         self.assertIsNone(J.parse_correct(""))
 
     def test_keys_come_from_the_environment_only(self):
-        old = os.environ.pop("CAESAR_TEST_KEY", None)
+        old = os.environ.pop("ROLEPO_TEST_KEY", None)
         try:
             with self.assertRaises(RuntimeError):
-                J.LLMJudge(key_env="CAESAR_TEST_KEY")
+                J.LLMJudge(key_env="ROLEPO_TEST_KEY")
         finally:
             if old is not None:
-                os.environ["CAESAR_TEST_KEY"] = old
+                os.environ["ROLEPO_TEST_KEY"] = old
 
 
 class ConfigTest(unittest.TestCase):
@@ -142,9 +142,11 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(values, Config().to_dict())
 
     def test_overrides(self):
-        cfg = load_config(None, ["plans_per_question=4", "use_swap=false", "prune_threshold=0.02", "worker_credit=report"])
-        self.assertEqual((cfg.plans_per_question, cfg.use_swap, cfg.prune_threshold, cfg.worker_credit),
-                         (4, False, 0.02, "report"))
+        cfg = load_config(None, ["rounds=1", "branches=1", "plans_per_question=12", "prune_threshold=0.02", "worker_credit=report"])
+        self.assertEqual((cfg.plans_per_question, cfg.branches, cfg.prune_threshold, cfg.worker_credit),
+                         (12, 1, 0.02, "report"))
+        with self.assertRaises(AssertionError):
+            load_config(None, ["rounds=1"])                      # a single round has no continuations
         with self.assertRaises(KeyError):
             load_config(None, ["no_such_key=1"])
         with self.assertRaises(AssertionError):

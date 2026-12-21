@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-from caesar import worker_ca as WC
+from rolepo import worker_ca as WC
 
 
 class StepAdvantageTest(unittest.TestCase):

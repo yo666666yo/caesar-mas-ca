@@ -23,10 +23,11 @@ def pct(x):
 
 def main():
     root = sys.argv[1] if len(sys.argv) > 1 else "results"
-    systems = [("qwen3", "Qwen3-4B / Qwen3-4B"), ("wideseek", "WideSeek-R1-4b / Qwen3-4B"), ("ours", "CAESAR / CAESAR")]
-    more = [("ours_planner", "CAESAR / Qwen3-4B"), ("ours_worker", "WideSeek-R1-4b / CAESAR"),
+    benches = ("gaia", "browsecomp")
+    systems = [("qwen3", "Qwen3-4B / Qwen3-4B"), ("wideseek", "WideSeek-R1-4b / Qwen3-4B"), ("ours", "RolePO / RolePO")]
+    more = [("ours_planner", "RolePO / Qwen3-4B"), ("ours_worker", "WideSeek-R1-4b / RolePO"),
             ("wideseek_think", "WideSeek think / Qwen3-4B")]                                 # printed once they exist
-    systems += [s for s in more if any(load(root, "{}_{}_decompose".format(b, s[0])) for b in ("gaia", "browsecomp"))]
+    systems += [s for s in more if any(load(root, "{}_{}_decompose".format(b, s[0])) for b in benches)]
     print("{:26s} | {:>6s} {:>6s} {:>6s} {:>6s} {:>6s} {:>6s} | {:>6s} {:>6s} {:>6s}".format(
         "Planner / Workers", "G-L1", "G-L2", "G-L3", "G-all", "G-ctl", "G-gain", "BC", "BC-ctl", "BCgain"))
     for key, name in systems:
@@ -40,6 +41,14 @@ def main():
         ba, bca = (b or {}).get("greedy_accuracy"), (bc or {}).get("greedy_accuracy")
         cells += [pct(ba), pct(bca), pct(ba - bca if ba is not None and bca is not None else None)]
         print("{:26s} | {} {} {} {} {} {} | {} {} {}".format(name, *cells))
+    print("\nWhat the second round adds: accuracy after the first round -> final (share of questions with a second round)")
+    for key, name in systems:
+        cells = []
+        for b in benches:
+            r = load(root, "{}_{}_decompose".format(b, key)) or {}
+            cells += [pct(r.get("greedy_first_round_accuracy")), pct(r.get("greedy_accuracy")),
+                      pct((r.get("greedy_second_round") or {}).get("sent_out"))]
+        print("{:26s} | GAIA {} -> {} ({}) | BrowseComp {} -> {} ({})".format(name, *cells))
 
 
 if __name__ == "__main__":

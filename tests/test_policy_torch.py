@@ -50,7 +50,7 @@ def tiny_model(directory: str) -> None:
 class PolicyTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from caesar.policy import Policy
+        from rolepo.policy import Policy
 
         cls.tmp = tempfile.TemporaryDirectory()
         tiny_model(cls.tmp.name)

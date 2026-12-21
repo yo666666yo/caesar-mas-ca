@@ -1,13 +1,13 @@
-"""The shared model: batched generation, forward-only scoring and the clipped update.
+"""One model: batched generation, forward-only scoring and the clipped update.
 
-One causal language model plays every role (the role is the prompt) and also produces the reading: two reserved
-vocabulary entries are never sampled, and the difference of their logits at the end of a reading context is the
-reading (the SAPO parameterisation). There is no critic network.
+The Planner, the Workers and the frozen Aggregator (trainable=False) are three instances of this class. The model of the
+Workers also produces the reading: two reserved vocabulary entries are never sampled, and the difference of their logits at
+the end of a reading context is the reading (the SAPO parameterisation). There is no critic network.
 
     generate(prompts, max_new, greedy)          sampling with temperature / top-k, reserved tokens suppressed; returns
                                                 the text with the sampled tokens and the stop reason (Generated)
-    sample_logprob(prompts, token_ids)          log-probability of tokens under that same sampling distribution
     logprob(prompts, completions)               log-probability of a text under the plain model (team score)
+    sample_logprob(prompts, token_ids)          log-probability of tokens under the sampling distribution (checks, tests)
     read(contexts)                              readings, forward only
     update(policy_samples, value_samples, ...)  PPO clipped objective under the sampling distribution + reading regression
 
@@ -115,10 +115,6 @@ class Policy:
         return self.tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
                                             enable_thinking=self.enable_thinking)
 
-    def count_tokens(self, texts: Sequence[str]) -> int:
-        texts = [t for t in texts if t]
-        return sum(len(x) for x in self.tok(texts, add_special_tokens=False)["input_ids"]) if texts else 0
-
     def _encode(self, text: str) -> List[int]:
         return self.tok(text, add_special_tokens=False)["input_ids"]
 
@@ -187,7 +183,7 @@ class Policy:
         return [Generated(text, ids, stopped) for text, (ids, stopped) in zip(texts, rows)]
 
     # ---- the sampling distribution --------------------------------------------------------------------------------
-    # generate(), sample_logprob() and update() all use this one definition: reserved readout tokens removed, logits
+    # generate(), update() and sample_logprob() all use this one definition: reserved readout tokens removed, logits
     # divided by the temperature, then everything below the k-th largest logit removed (ties with it are kept).
     def _sampling_logits(self, h):
         logits = self.head(h).float()
