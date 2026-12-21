@@ -4,7 +4,7 @@
     --worker-model       the model of the Workers
     --aggregator-model   the frozen Aggregator, the same one for every team that is compared (Qwen3-4B-Instruct-2507)
 
-The teams of the main table (scripts/run_eval.sh runs all of them, with the same two rounds, prompts and limits):
+The teams of the main table (scripts/run_eval.sh runs all of them, with the same protocol, prompts and limits):
     Qwen3-4B    planner Qwen3-4B              workers Qwen3-4B
     WideSeek    planner WideSeek-R1-4b        workers Qwen3-4B            where our training starts
     RoleMAS      planner final_model/planner   workers final_model/worker  the same team after our training
@@ -29,8 +29,10 @@ Modes
                        threshold (needs a RoleMAS-trained Worker model, whose readings are trained).
 
 Keys are read from the environment (TAVILY_API_KEY, DEEPSEEK_API_KEY); they are never arguments.
-Decoding is greedy; --samples n adds n sampled runs per question (avg@n, pass@n). The answer after the first round is graded
-too (first_round_accuracy), which shows what the second round adds.
+Decoding is greedy; --samples n adds n sampled runs per question (avg@n, pass@n). The team answers after every round; its answers
+after rounds 1, 2, 4 and 8 are graded too, which shows what the accuracy would be with fewer rounds (accuracy_after_round).
+
+    --bench planner_check   200 fixed training questions of BrowseComp-Plus: compares Planners before one of them is trained
 """
 from __future__ import annotations
 
@@ -57,22 +59,24 @@ def load_bench(args):
             exclude = [r["question"] for r in D.load_bcp_split(args.exclude_train, "train")]
         elif args.exclude_train_jsonl:
             exclude = [r["question"] for r in D.load_jsonl(args.exclude_train_jsonl)]
-        subset = args.subset or os.path.join("data", "browsecomp_eval{}_seed{}.json".format(args.n, args.subset_seed))
-        return D.browsecomp_subset(args.data, subset, n=args.n, seed=args.subset_seed, exclude_questions=exclude)
+        n = args.n or 300
+        subset = args.subset or os.path.join("data", "browsecomp_eval{}_seed{}.json".format(n, args.subset_seed))
+        return D.browsecomp_subset(args.data, subset, n=n, seed=args.subset_seed, exclude_questions=exclude)
     if args.bench == "bcp":
         return D.load_bcp_split(args.data, "test")
+    if args.bench == "planner_check":
+        return D.fixed_sample(D.load_bcp_split(args.data, "train"), args.n or 200, args.subset_seed)
     return D.load_jsonl(args.data)
 
 
 def prune(rollouts, t, worker, cfg, source, threshold):
     """Drop a line of round t before execution when its start reading is below the threshold. The start reading sees the
-    question, the plans and the line, and needs no search. The best line of a plan is always kept."""
+    question, the plan and the line, and needs no search. The best line of a plan is always kept."""
     jobs, samples = [], []
     for r in rollouts:
-        plans = [rd.lines for rd in r.rounds[:t + 1]]
         for k, b in enumerate(r.rounds[t].blocks):
             jobs.append(b)
-            samples.append(T.start_sample(r.question, plans, k, worker, cfg, source))
+            samples.append(T.start_sample(r, t, k, worker, cfg, source))
     for b, values in zip(jobs, worker.read(samples)):
         b.readings = values
     for r in rollouts:
@@ -115,9 +119,25 @@ def grade(rollouts, texts, match, judge):
     return rule, [float(bool(g)) for g in grades], sum(g is None for g in grades)
 
 
+def after_rounds(rollouts, final, match, judge, limit):
+    """Accuracy if the team had to stop after round 1, 2, 4, ...: the answer it had by then. final: the verdicts at the end; an
+    answer that did not change until the end keeps its verdict, and equal answers are graded once."""
+    known = {(i, T.extract_answer(r.answer_text)): v for i, (r, v) in enumerate(zip(rollouts, final))}
+    then = {}
+    for m in sorted({m for m in (1, 2, 4, 8) if m < limit} | {limit}):
+        then[m] = [r.answers[min(m, len(r.answers)) - 1] for r in rollouts]
+        new = {}
+        for i, text in enumerate(then[m]):
+            if (i, T.extract_answer(text)) not in known:
+                new[i, T.extract_answer(text)] = text
+        rule, llm, _ = grade([rollouts[i] for i, _ in new], list(new.values()), match, judge)
+        known.update(zip(new, llm if llm is not None else rule))
+    return {m: [known[i, T.extract_answer(text)] for i, text in enumerate(texts)] for m, texts in then.items()}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--bench", required=True, choices=["gaia", "browsecomp", "bcp", "jsonl"])
+    ap.add_argument("--bench", required=True, choices=["gaia", "browsecomp", "bcp", "planner_check", "jsonl"])
     ap.add_argument("--data", required=True)
     ap.add_argument("--planner-model", required=True)
     ap.add_argument("--worker-model", required=True)
@@ -133,7 +153,7 @@ def main():
     ap.add_argument("--judge-model", default=J.DEEPSEEK_MODEL)
     ap.add_argument("--judge-key-env", default=J.DEEPSEEK_KEY_ENV)
     ap.add_argument("--all-gaia", action="store_true", help="include questions with attached files (not readable)")
-    ap.add_argument("--n", type=int, default=300, help="BrowseComp: size of the evaluation subset")
+    ap.add_argument("--n", type=int, default=0, help="size of the fixed subset (BrowseComp 300, planner_check 200)")
     ap.add_argument("--subset-seed", type=int, default=2027, help="BrowseComp: seed of the subset")
     ap.add_argument("--subset", default="", help="BrowseComp: file with the saved subset (created on first use)")
     ap.add_argument("--exclude-train", default="", help="BrowseComp-Plus directory whose train questions are excluded")
@@ -146,6 +166,9 @@ def main():
     ap.add_argument("--prune-threshold", type=float, default=None)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--planner-device", default="", help="a second GPU for a large Planner, e.g. cuda:1 (default: --device)")
+    ap.add_argument("--planner-parked", action="store_true",
+                    help="a large Planner on one GPU: it waits in CPU memory while the Workers are working")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -167,17 +190,19 @@ def main():
 
     loaded = {}
 
-    def load(path, thinking=False):                     # roles that are played by the same checkpoint share one copy
-        if (path, thinking) not in loaded:
-            loaded[path, thinking] = Policy(path, device=args.device, trainable=False, gen_tokens=cfg.gen_tokens,
-                                            readout_plus=cfg.readout_plus, readout_minus=cfg.readout_minus,
-                                            readout_scale=cfg.readout_scale, temperature=cfg.temperature, top_k=cfg.top_k,
-                                            enable_thinking=thinking)
-        return loaded[path, thinking]
+    def load(path, thinking=False, device=args.device, parked=False):   # roles played by the same checkpoint share one copy
+        key = path, thinking, device, parked
+        if key not in loaded:
+            loaded[key] = Policy(path, device=device, trainable=False, parked=parked,
+                                 gen_tokens=cfg.gen_tokens // 2 if parked else cfg.gen_tokens,
+                                 readout_plus=cfg.readout_plus, readout_minus=cfg.readout_minus,
+                                 readout_scale=cfg.readout_scale, temperature=cfg.temperature, top_k=cfg.top_k,
+                                 enable_thinking=thinking)
+        return loaded[key]
 
     def make_team():
-        return T.Team(T.Role(load(args.planner_model, args.planner_thinking), args.planner_max_new),
-                      T.Role(load(args.worker_model)), T.Role(load(args.aggregator_model)))
+        planner = load(args.planner_model, args.planner_thinking, args.planner_device or args.device, args.planner_parked)
+        return T.Team(T.Role(planner, args.planner_max_new), T.Role(load(args.worker_model)), T.Role(load(args.aggregator_model)))
 
     match = J.gaia_match if args.bench == "gaia" else J.rule_match
     result = {"bench": args.bench, "mode": args.mode, "planner_model": args.planner_model,
@@ -198,20 +223,14 @@ def main():
         if llm is not None:
             result[mode + "_accuracy_llm"] = mean(llm)
             result[mode + "_judge_unparsed"] = unparsed
-        first_score = main_score
-        if cfg.rounds > 1:                              # what the second round adds: grade the answer after the first one
-            changed = [i for i, r in enumerate(rollouts) if T.extract_answer(r.first_answer) != preds[i]]
-            first_rule, first_llm, _ = grade([rollouts[i] for i in changed], [rollouts[i].first_answer for i in changed],
-                                             match, judge)
-            first_score = list(main_score)              # an unchanged answer keeps its verdict
-            for i, v in zip(changed, first_llm if first_llm is not None else first_rule):
-                first_score[i] = v
-            result[mode + "_first_round_accuracy"] = mean(first_score)
-            result[mode + "_second_round"] = {
-                "sent_out": mean(not r.rounds[1].done for r in rollouts),
-                "malformed": mean(r.rounds[1].meta["malformed"] for r in rollouts),
-                "wrong_to_right": sum(a < b for a, b in zip(first_score, main_score)),
-                "right_to_wrong": sum(a > b for a, b in zip(first_score, main_score))}
+        then = after_rounds(rollouts, main_score, match, judge, cfg.rounds)
+        first_score = then[1]
+        result[mode + "_accuracy_after_round"] = {str(m): mean(v) for m, v in then.items()}
+        result[mode + "_rounds"] = dict(spread([len(r.rounds) for r in rollouts]),
+                                        ended={why: sum(r.ended == why for r in rollouts) for why in ("done", "rounds", "length")},
+                                        malformed=sum(r.malformed for r in rollouts),
+                                        wrong_to_right=sum(a < b for a, b in zip(first_score, main_score)),
+                                        right_to_wrong=sum(a > b for a, b in zip(first_score, main_score)))
         if mode == "sampled":
             result["pass@{}".format(n)] = mean(max(main_score[i * n:(i + 1) * n]) for i in range(len(rows)))
         levels = sorted({r.get("level", "") for r in rows} - {""})
@@ -243,8 +262,9 @@ def main():
         with (out / "{}_{}.jsonl".format(args.bench, mode)).open("w") as f:
             for r, p in zip(rollouts, preds):
                 f.write(json.dumps({
-                    "qid": r.qid, "gold": r.gold, "answer": p, "first_answer": T.extract_answer(r.first_answer),
-                    "rounds": [{"reply": str(rd.text), "plan": rd.lines, "uses": rd.uses, "done": rd.done, "meta": rd.meta,
+                    "qid": r.qid, "gold": r.gold, "answer": p, "answers": [T.extract_answer(a) for a in r.answers], "ended": r.ended,
+                    "planner": [m["content"] for m in r.log if m["role"] == "assistant"],
+                    "rounds": [{"plan": rd.lines, "uses": rd.uses, "meta": rd.meta,
                                 "workers": [{"subtask": b.subtask, "status": b.status, "pruned": b.pruned,
                                              "start_reading": b.readings[0] if b.readings else None,
                                              "steps": [[s.kind, s.completion] for s in b.steps]} for b in rd.blocks]}

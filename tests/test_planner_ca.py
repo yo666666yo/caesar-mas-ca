@@ -1,6 +1,7 @@
 """Planner credit (plain Python, no model): python -m unittest tests.test_planner_ca -v"""
 from __future__ import annotations
 
+import itertools
 import math
 import random
 import unittest
@@ -116,105 +117,148 @@ class RoundCreditTest(unittest.TestCase):
     Plan A finds the film (score after the first round 0.10); one continuation then finds the city (0.80), the other one
     forgets to name the film and finds nothing (0.10). Plan B finds nothing (0.01); one continuation still finds nothing
     (0.01), the other one finds the film (0.10)."""
-    final, stop = [[0.80, 0.10], [0.01, 0.10]], [0.10, 0.01]
-    none = [0.0, 0.0], [[0.0, 0.0], [0.0, 0.0]]
 
-    def close(self, a, b):
-        self.assertEqual(len(a), len(b))
-        for x, y in zip(a, b):
-            self.assertAlmostEqual(x, y)
+    @staticmethod
+    def example(luck=((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)), split=1):
+        """luck: per plan, of round 1 and of round 2 in both halves"""
+        return [PC.Root([PC.Path([stop, end], [d[0], d[1 + b]], 2) for b, end in enumerate(ends)], split)
+                for stop, ends, d in ((0.10, (0.80, 0.10), luck[0]), (0.01, (0.01, 0.10), luck[1]))]
+
+    def credits(self, roots, beta=0.0, gamma=1.0, target="final"):
+        """root -> {(path, decision): (credit, weight)}"""
+        return [{(c.path, c.decision): (c.value, c.weight) for c in found} for found in PC.plan_credits(roots, beta, gamma, target)]
+
+    def close(self, got, want):
+        self.assertEqual(sorted(got), sorted(want))
+        for key in want:
+            for x, y in zip(got[key], want[key]):
+                self.assertAlmostEqual(x, y, msg=key)
 
     def test_each_round_is_compared_within_its_own_state(self):
-        first, second = PC.plan_credits(self.final, self.stop, *self.none, beta=0.0)
-        self.close(first, [0.395, -0.395])                  # what comes of finding the film is part of the plan's score
-        self.close(second[0], [0.70, -0.70])                # same first round: only the second plan makes the difference
-        self.close(second[1], [-0.09, 0.09])                # a good continuation of a bad first round is still credited
+        a, b = self.credits(self.example())
+        # what comes of finding the film is part of the first plan's return; the second plans differ from each other only
+        self.close(a, {(0, 0): (0.395, 1.0), (0, 1): (0.70, 0.5), (1, 1): (-0.70, 0.5)})
+        self.close(b, {(0, 0): (-0.395, 1.0), (0, 1): (-0.09, 0.5), (1, 1): (0.09, 0.5)})       # a good answer to a bad start still counts
 
     def test_the_myopic_ablation_hardly_pays_for_groundwork(self):
-        first, second = PC.plan_credits(self.final, self.stop, *self.none, beta=0.0, target="stop")
-        self.close(first, [0.09, -0.09])
-        self.close(second[0], [0.70, -0.70])
+        a, _ = self.credits(self.example(), target="stop")
+        self.close(a, {(0, 0): (0.09, 1.0), (0, 1): (0.70, 0.5), (1, 1): (-0.70, 0.5)})
 
-    def test_without_branching_a_continuation_is_compared_with_stopping(self):
-        first, second = PC.plan_credits([[0.80], [0.01]], self.stop, [0.0, 0.0], [[0.0], [0.0]], beta=0.0)
-        self.close(first, [0.79, -0.79])
-        self.close([a for row in second for a in row], [0.70, 0.0])
+    def test_without_a_split_a_round_is_compared_with_stopping_before_it(self):
+        roots = [PC.Root([PC.Path([0.10, 0.80], [0.0, 0.0], 3)]), PC.Root([PC.Path([0.01], [0.0], 2)])]
+        a, b = self.credits(roots)
+        self.close(a, {(0, 0): (0.79, 1.0), (0, 1): (0.70, 1.0), (0, 2): (0.0, 1.0)})           # the last decision was DONE
+        self.close(b, {(0, 0): (-0.79, 1.0), (0, 1): (0.0, 1.0)})
 
-    def test_the_luck_of_both_rounds_is_removed(self):
-        d1, d2 = [0.3, -0.2], [[0.3, -0.2], [-0.2, 0.3]]
-        first, second = PC.plan_credits(self.final, self.stop, d1, d2, beta=0.5)
-        ya = 0.45 - 0.5 * (0.3 + 0.05)                      # the second round enters by its mean over the continuations
-        yb = 0.055 - 0.5 * (-0.2 + 0.05)
-        self.close(first, [ya - yb, yb - ya])
-        gap = (0.80 - 0.5 * 0.3) - (0.10 + 0.5 * 0.2)       # the first round's luck is the same on both sides: not needed
-        self.close(second[0], [gap, -gap])
-        self.assertEqual(PC.first_round_parts(self.final, self.stop, d1, d2)[0], [0.45, 0.055])
-        self.assertEqual(PC.first_round_parts(self.final, self.stop, d1, d2, "stop"), (self.stop, d1))
+    def test_a_long_trajectory(self):
+        # rounds 1 and 2 are shared, the third decision is taken twice: one half stops, the other one goes on for two rounds
+        root = PC.Root([PC.Path([0.1, 0.2], [0.0, 0.0], 3), PC.Path([0.1, 0.2, 0.2, 0.6], [0.0] * 4, 5)], split=2)
+        other = PC.Root([PC.Path([0.3], [0.0], 2)])
+        g = 0.9
+        stop, on = g * 0.2, g ** 3 * 0.6
+        a, _ = self.credits([root, other], gamma=g)
+        self.close(a, {(0, 0): ((stop + on) / 2 - 0.3, 1.0),    # against the other root
+                       (0, 1): ((stop + on) / 2 - 0.1, 1.0),    # before the split: both halves, against stopping after round 1
+                       (0, 2): (stop - on, 0.5), (1, 2): (on - stop, 0.5),                      # DONE against going on
+                       (1, 3): (on - g ** 2 * 0.2, 0.5),        # round 3 had found nothing: stopping there is worth 0.81 * 0.2
+                       (1, 4): (0.0, 0.5)})                     # DONE
 
-    def test_the_two_credits_give_an_unbiased_gradient_of_the_final_score(self):
-        # Every outcome of a small problem is enumerated. First round: plan a in {0, 1}, the Workers succeed (o = 1) or not.
-        # Second round: DONE (c = 0) or plan c in {1, 2}, whose Workers succeed (e = 1) or not. G = 2 plans, B = 2
-        # continuations, and reading differences whose mean is 0 for every plan in every state.
-        G, B, beta = 2, 2, 0.6
-        rng = random.Random(5)
-        phi1 = [0.3, -0.4]
-        phi2 = {(a, o): [rng.gauss(0, 1) for _ in range(3)] for a in (0, 1) for o in (0, 1)}
-        p1 = [0.3, 0.8]                                                                     # success of plan a
-        p2 = {(a, o, c): rng.uniform(0.1, 0.9) for a, o in phi2 for c in (1, 2)}
-        stop = {(a, o): rng.uniform(0.0, 0.3) for a, o in phi2}
-        final = {(a, o, c, e): rng.uniform(0.0, 1.0) for a, o, c in p2 for e in (0, 1)}
-        final.update({(a, o, 0, 0): stop[a, o] for a, o in phi2})
-        d1 = {(a, o): (0.4 + a) * (o - p1[a]) for a, o in phi2}
-        d2 = {(a, o, c, e): 0.5 * c * (e - p2[a, o, c]) for a, o, c in p2 for e in (0, 1)}
-        d2.update({(a, o, 0, 0): 0.0 for a, o in phi2})
+    def test_a_further_round_has_to_raise_the_score_by_its_share(self):
+        for before, after, worth in ((0.40, 0.41, False), (0.40, 0.45, True), (0.02, 0.03, True)):
+            a, _ = self.credits([PC.Root([PC.Path([before, after], [0.0, 0.0], 3)]), PC.Root([PC.Path([0.0], [0.0], 2)])], gamma=0.97)
+            self.assertEqual(a[0, 1][0] > 0, worth)
 
-        def softmax(v):
-            z = [math.exp(x) for x in v]
-            return [x / sum(z) for x in z]
+    def test_the_luck_of_every_round_is_removed(self):
+        luck = ((0.3, 0.3, -0.2), (-0.2, -0.2, 0.3))
+        roots, g, beta = self.example(luck), 0.9, 0.5
+        a, _ = self.credits(roots, beta=beta, gamma=g)
+        ya = g * 0.45 - beta * (0.3 + g * 0.05)             # the second round enters by the mean over both halves
+        yb = g * 0.055 - beta * (-0.2 + g * 0.05)
+        gap = g * ((0.80 - beta * 0.3) - (0.10 + beta * 0.2))       # the first round's luck is the same on both sides
+        self.close(a, {(0, 0): (ya - yb, 1.0), (0, 1): (gap, 0.5), (1, 1): (-gap, 0.5)})
+        score, d = PC.first_round_parts(roots[0], g)
+        self.assertAlmostEqual(score, g * 0.45)
+        self.assertAlmostEqual(d, 0.3 + g * 0.05)
+        self.assertEqual(PC.first_round_parts(roots[0], g, "stop"), (0.10, 0.3))
 
-        def second_round(p2nd, a, o):
-            for c in range(3):
-                for e, pe in ([(0, 1.0)] if c == 0 else [(0, 1 - p2[a, o, c]), (1, p2[a, o, c])]):
-                    yield c, e, p2nd[c] * pe
+    def test_the_credits_give_an_unbiased_gradient_of_the_expected_return(self):
+        # Every outcome of a small problem is enumerated: at most three rounds; in each one the Planner picks plan 1 or 2, or DONE
+        # from the second round on; the Workers of the round then succeed or not. Scores are arbitrary numbers per history,
+        # luck has mean 0 for every plan in every state, and the Planner's choices depend on everything that has happened.
+        T, gamma, beta = 3, 0.8, 0.6
+        rng, table = random.Random(3), {}
 
-        def objective(first, second):
-            pi1 = softmax(first)
-            return sum(pi1[a] * (p1[a] if o else 1 - p1[a]) * p * final[a, o, c, e]
-                       for a, o in second for c, e, p in second_round(softmax(second[a, o]), a, o))
+        def pick(key, lo, hi):
+            return table.setdefault(key, rng.uniform(lo, hi))
 
-        keys = [("first", i) for i in range(2)] + [(state, i) for state in phi2 for i in range(3)]
-        exact = {}
-        for key in keys:                                    # the true gradient, by central differences
-            value = []
-            for step in (1e-5, -1e-5):
-                first, second = list(phi1), {k: list(v) for k, v in phi2.items()}
-                (first if key[0] == "first" else second[key[0]])[key[1]] += step
-                value.append(objective(first, second))
-            exact[key] = (value[0] - value[1]) / 2e-5
+        def options(h):
+            return (1, 2) if not h else (0, 1, 2)
 
-        pi1, pi2 = softmax(phi1), {k: softmax(v) for k, v in phi2.items()}
-        starts = [(a, o, pi1[a] * (p1[a] if o else 1 - p1[a])) for a in (0, 1) for o in (0, 1)]
-        families = []                                       # one first-round plan with its two continuations
-        for a, o, p in starts:
-            for x in second_round(pi2[a, o], a, o):
-                for y in second_round(pi2[a, o], a, o):
-                    families.append((a, o, (x[:2], y[:2]), p * x[2] * y[2]))
-        self.assertAlmostEqual(sum(f[-1] for f in families), 1.0)
-        mean = {key: 0.0 for key in keys}
-        for f in families:
-            for g in families:
-                group, prob = (f, g), f[-1] * g[-1]
-                first, second = PC.plan_credits([[final[(a, o) + x] for x in xs] for a, o, xs, _ in group],
-                                                [stop[a, o] for a, o, _, _ in group], [d1[a, o] for a, o, _, _ in group],
-                                                [[d2[(a, o) + x] for x in xs] for a, o, xs, _ in group], beta)
-                for (a, o, xs, _), a1, a2 in zip(group, first, second):
-                    for i in range(2):                      # d log softmax / d logit = indicator - probability
-                        mean["first", i] += prob * a1 * ((i == a) - pi1[i]) / G
-                    for (c, _), credit in zip(xs, a2):
-                        for i in range(3):
-                            mean[(a, o), i] += prob * credit * ((i == c) - pi2[a, o][i]) / (G * B)
-        for key in keys:
-            self.assertAlmostEqual(mean[key], exact[key], places=7)
+        def policy(h, bump=None):
+            z = {a: math.exp(pick(("logit", h, a), -1, 1) + (bump[1] if bump and bump[0] == (h, a) else 0.0)) for a in options(h)}
+            return {a: x / sum(z.values()) for a, x in z.items()}
+
+        def success(h, a):
+            return pick(("success", h, a), 0.2, 0.8)
+
+        def outcomes(h, a):
+            return [(h + ((a, 0),), 1 - success(h, a)), (h + ((a, 1),), success(h, a))]
+
+        def path(end):
+            h, done = end
+            scores = [pick(("score", h[:t + 1]), 0, 1) for t in range(len(h))]
+            luck = [(1 + a) * (o - success(h[:t], a)) for t, (a, o) in enumerate(h)]
+            return PC.Path(scores, luck, len(h) + done)
+
+        def go_on(h, bump=None):                            # every end that can be reached from history h
+            if len(h) == T:
+                yield (h, False), 1.0
+                return
+            for a, p in policy(h, bump).items():
+                if a == 0:
+                    yield (h, True), p
+                else:
+                    for nxt, q in outcomes(h, a):
+                        for end, r in go_on(nxt, bump):
+                            yield end, p * q * r
+
+        def roots(h, p, coin):                              # every way a root can go: its ends, where it was split, probability
+            if len(h) == T:
+                yield [(h, False)], None, p
+                return
+            split = 0.0 if not h or coin == 0 else 1.0 if len(h) == T - 1 else coin
+            for a, q in policy(h).items() if split < 1 else ():
+                if a == 0:
+                    yield [(h, True)], None, p * (1 - split) * q
+                else:
+                    for nxt, r in outcomes(h, a):
+                        yield from roots(nxt, p * (1 - split) * q * r, coin)
+            if split:
+                ends = list(go_on(h))
+                for x, q in ends:
+                    for y, r in ends:
+                        yield [x, y], len(h), p * split * q * r
+
+        def objective(bump=None):
+            return sum(p * path(end).discounted(gamma)[0] for end, p in go_on((), bump))
+        states = [h for n in range(T) for h in itertools.product(itertools.product((1, 2), (0, 1)), repeat=n)]
+        exact = {(h, a): (objective(((h, a), 1e-5)) - objective(((h, a), -1e-5))) / 2e-5 for h in states for a in options(h)}
+        self.assertGreater(max(map(abs, exact.values())), 0.01)
+        for coin in (0.0, 0.5, 1.0):
+            mean, total = dict.fromkeys(exact, 0.0), 0.0
+            for ends, split, p in roots((), 1.0, coin):
+                total += p
+                # the other roots of the question do not depend on this one: any constant can stand for them
+                root, other = PC.Root([path(e) for e in ends], split), PC.Root([PC.Path([0.4], [0.0], 2)])
+                for c in PC.plan_credits([root, other], beta, gamma)[0]:
+                    h, done = ends[c.path]
+                    before, chosen = h[:c.decision], h[c.decision][0] if c.decision < len(h) else 0
+                    pi = policy(before)
+                    for a in pi:                            # d log softmax / d logit = indicator - probability
+                        mean[before, a] += p * c.weight * c.value * ((a == chosen) - pi[a])
+            self.assertAlmostEqual(total, 1.0)
+            for key in exact:
+                self.assertAlmostEqual(mean[key], exact[key], places=8, msg=(coin, key))
 
 
 if __name__ == "__main__":

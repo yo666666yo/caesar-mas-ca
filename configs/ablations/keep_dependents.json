@@ -1,4 +1,4 @@
 {
-  "_comment": "Leaving out a first-round report keeps the second-round reports that continue it.",
+  "_comment": "Leaving out a report keeps the later reports that continue it.",
   "remove_dependents": false
 }

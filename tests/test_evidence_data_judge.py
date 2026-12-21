@@ -13,6 +13,8 @@ from rolemas import judge as J
 from rolemas.config import Config, load_config
 from rolemas.policy_batches import budget_batches
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 SHOWN = ["Christopher Nolan was born on 30 July 1970 in Westminster, London.",
          "Denis Villeneuve (born October 3, 1967) is a Canadian filmmaker."]
 
@@ -135,22 +137,89 @@ class JudgeTest(unittest.TestCase):
 
 class ConfigTest(unittest.TestCase):
     def test_default_file_matches_the_dataclass(self):
-        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        with open(os.path.join(here, "configs", "default.json")) as f:
+        with open(os.path.join(ROOT, "configs", "default.json")) as f:
             values = json.load(f)
         values.pop("_comment", None)
         self.assertEqual(values, Config().to_dict())
 
     def test_overrides(self):
-        cfg = load_config(None, ["rounds=1", "branches=1", "plans_per_question=12", "prune_threshold=0.02", "worker_credit=report"])
-        self.assertEqual((cfg.plans_per_question, cfg.branches, cfg.prune_threshold, cfg.worker_credit),
-                         (12, 1, 0.02, "report"))
-        with self.assertRaises(AssertionError):
-            load_config(None, ["rounds=1"])                      # a single round has no continuations
-        with self.assertRaises(KeyError):
-            load_config(None, ["no_such_key=1"])
-        with self.assertRaises(AssertionError):
-            load_config(None, ["worker_credit=magic"])
+        cfg = load_config(None, ["rounds=1", "plans_per_question=12", "prune_threshold=0.02", "worker_credit=report"])
+        self.assertEqual((cfg.rounds, cfg.plans_per_question, cfg.prune_threshold, cfg.worker_credit), (1, 12, 0.02, "report"))
+        for bad in ("lerning_rate=1", "worker_credit=none", "split_prob=1.5", "round_discount=0", "max_seq_tokens=1000"):
+            with self.assertRaises((KeyError, AssertionError)):
+                load_config(None, [bad])
+
+    def test_the_ablation_files(self):
+        folder = os.path.join(ROOT, "configs", "ablations")
+        self.assertGreater(len(os.listdir(folder)), 10)
+        for name in os.listdir(folder):
+            self.assertNotEqual(load_config(os.path.join(folder, name)).to_dict(), Config().to_dict(), name)
+
+
+class AccuracyByRoundTest(unittest.TestCase):
+    def test_the_answer_the_team_had_after_each_round(self):
+        from rolemas import evaluate
+        from rolemas.team import Rollout
+
+        def after(*answers):
+            return Rollout("x", "born when?", "1970", answers=["<answer>{}</answer>".format(a) for a in answers])
+        rollouts = [after("1967", "1970", "1970"), after("1970"), after("1970", "1970", "1967", "1967", "1967")]
+        asked = []
+
+        class Judge:
+            def grade(self, items):
+                asked.append([i["response"] for i in items])
+                return [i["response"] == "1970" for i in items]
+        for judge in (None, Judge()):
+            _, llm, _ = evaluate.grade(rollouts, [r.answer_text for r in rollouts], J.rule_match, judge)
+            final = llm or [1.0, 1.0, 0.0]
+            got = evaluate.after_rounds(rollouts, final, J.rule_match, judge, 20)
+            self.assertEqual(got, {1: [0.0, 1.0, 1.0], 2: [1.0, 1.0, 1.0], 4: [1.0, 1.0, 0.0], 8: final, 20: final})
+        # the final answers, then only the answers that are new: the judge never sees the same one twice
+        self.assertEqual([a for a in asked if a], [["1970", "1970", "1967"], ["1967", "1970"]])
+        self.assertEqual(list(evaluate.after_rounds(rollouts, final, J.rule_match, None, 2)), [1, 2])
+
+
+class PlannerCheckTest(unittest.TestCase):
+    def test_the_same_questions_on_every_machine(self):
+        rows = [{"qid": str(i)} for i in range(50)]
+        got = D.fixed_sample(rows, 10)
+        self.assertEqual(len(got), 10)
+        self.assertEqual({r["qid"] for r in got}, {r["qid"] for r in D.fixed_sample(rows[::-1], 10)})
+        self.assertNotEqual(got, D.fixed_sample(rows, 10, seed=1))
+
+    def test_the_comparison_of_planners(self):
+        import contextlib
+        import importlib.util
+        import io
+        import sys
+        from unittest.mock import patch
+
+        spec = importlib.util.spec_from_file_location("compare_planners", os.path.join(ROOT, "scripts", "compare_planners.py"))
+        script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+        with tempfile.TemporaryDirectory() as d:
+            def result(name, right):
+                os.makedirs(os.path.join(d, "planner_" + name), exist_ok=True)
+                with open(os.path.join(d, "planner_" + name, "result.json"), "w") as f:
+                    json.dump({"greedy_accuracy": right / 100, "greedy_accuracy_after_round": {"1": 0.1, "20": right / 100},
+                               "greedy_rounds": {"mean": 3.0}, "greedy_cost": {"workers_run_per_question": 7.0}}, f)
+                with open(os.path.join(d, "planner_" + name, "per_question.json"), "w") as f:
+                    json.dump({str(q): {"greedy": [float(q < right)]} for q in range(100)}, f)
+
+            def run():
+                out = io.StringIO()
+                with patch.object(sys, "argv", ["x", d]), contextlib.redirect_stdout(out):
+                    return script.main(), out.getvalue()
+            result("qwen3", 20)
+            result("wideseek", 25)
+            self.assertEqual(run()[0], 0)                       # the large one is still missing
+            result("swarm", 32)
+            code, text = run()
+            self.assertEqual(code, 0)
+            self.assertIn("SearchSwarm-30B-A3B - WideSeek-R1-4b: +7.0 points", text)
+            result("swarm", 33)
+            self.assertEqual(run()[0], 3)
 
 
 class BatchTest(unittest.TestCase):

@@ -1,0 +1,5 @@
+{
+  "_comment": "No trajectory is split, G = 6: every round after the first is compared with stopping before it.",
+  "plans_per_question": 6,
+  "split_prob": 0.0
+}

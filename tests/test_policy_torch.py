@@ -16,7 +16,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from rolemas.sequences import Read, Sample
+from rolemas.sequences import Conversation, Read, Sample
 
 try:
     import tokenizers  # noqa: F401
@@ -35,12 +35,13 @@ TEMPLATE = ("{% for m in messages %}<|{{ m['role'] }}|> {{ m['content'] }} <eos>
             "{% if add_generation_prompt %}<|assistant|>{% endif %}")
 
 
-def tiny_model(directory: str) -> None:
-    """Qwen3 in miniature: more query than key/value heads, rotary positions, a chat template with an end token."""
+def tiny_model(directory: str, experts: bool = False) -> None:
+    """Qwen3 in miniature: more query than key/value heads, rotary positions, a chat template with an end token. experts: the
+    mixture-of-experts version, the architecture of SearchSwarm-30B-A3B."""
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import WhitespaceSplit
-    from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
+    from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
 
     vocab = {w: i for i, w in enumerate(SPECIALS + WORDS)}
     tk = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
@@ -50,9 +51,14 @@ def tiny_model(directory: str) -> None:
     tok.chat_template = TEMPLATE
     tok.save_pretrained(directory)
     torch.manual_seed(0)
-    Qwen3ForCausalLM(Qwen3Config(vocab_size=len(vocab), hidden_size=32, intermediate_size=64, num_hidden_layers=2,
-                                 num_attention_heads=4, num_key_value_heads=2, head_dim=8, eos_token_id=1, pad_token_id=0,
-                                 initializer_range=0.2)).save_pretrained(directory)
+    shape = dict(vocab_size=len(vocab), hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
+                 num_key_value_heads=2, head_dim=8, eos_token_id=1, pad_token_id=0, initializer_range=0.2)
+    if experts:
+        model = Qwen3MoeForCausalLM(Qwen3MoeConfig(num_experts=4, num_experts_per_tok=2, norm_topk_prob=True,
+                                                    moe_intermediate_size=32, **shape))
+    else:
+        model = Qwen3ForCausalLM(Qwen3Config(**shape))
+    model.save_pretrained(directory)
 
 
 @unittest.skipUnless(HAVE_TORCH, "torch / transformers / tokenizers not installed")
@@ -77,9 +83,14 @@ class PolicyTest(unittest.TestCase):
     def ask(self, p, *questions):
         return [p.chat([{"role": "user", "content": q}]) for q in questions]
 
+    def converse(self, p, prompts, act, max_new, greedy=False):
+        chats = [Conversation(p.encode(x)) for x in prompts]
+        p.converse(chats, act, max_new, greedy)
+        return chats
+
     def write(self, p, prompts, max_new, greedy=False):
         """One reply to each prompt."""
-        return p.converse(prompts, lambda done: [None] * len(done), max_new, greedy)
+        return self.converse(p, prompts, lambda done: [None] * len(done), max_new, greedy)
 
     def next_logits(self, p, ids):
         """The next token's logits by a plain forward pass over the whole text."""
@@ -114,7 +125,7 @@ class PolicyTest(unittest.TestCase):
                 asked = []
                 p.gen_tokens = budget
                 with patch.object(decoding, "LAG", lag), patch.object(decoding, "READ", 16 if lag else 2048):
-                    chats = p.converse(prompts, act, 7, greedy=True)
+                    chats = self.converse(p, prompts, act, 7, greedy=True)
                 self.assertEqual(sorted(asked), [(i, k + 1) for i, n in enumerate(turns) for k in range(n)])
                 if written is None:
                     written = [c.ids for c in chats]
@@ -123,7 +134,7 @@ class PolicyTest(unittest.TestCase):
                 self.assertEqual([c.ids for c in chats], written, (budget, lag))
         self.assertEqual({r.stopped for c in chats for r in c.replies}, {True, False})
 
-    def check_conversation(self, p, prompt, c, texts):
+    def check_conversation(self, p, prompt, c, texts, max_new=7):
         at = p.encode(prompt)
         self.assertEqual(c.ids[:len(at)], at)
         for k, r in enumerate(c.replies):
@@ -135,10 +146,56 @@ class PolicyTest(unittest.TestCase):
                 at = at + [t]
             self.assertEqual((r.stopped, len(at)), (at[-1] == 1, r.end))
             if not r.stopped:
-                self.assertEqual(r.n_tokens, 7)
+                self.assertEqual(r.n_tokens, max_new)
             if k + 1 < len(c.replies):
                 at = at + ([] if r.stopped else [1]) + p.encode("<|user|> {} <eos> <|assistant|>".format(texts[k]))
         self.assertEqual(c.ids, at)
+
+    def test_a_conversation_can_be_continued_later(self):
+        # the Planner writes one reply per round; its Workers run in between
+        p = self.policy(trainable=False)
+        prompts, messages = self.ask(p, "find the year", "how many years apart nolan"), ["one two", "three four plan"]
+        want = self.converse(p, prompts, lambda done: [messages[len(c.replies) - 1] if len(c.replies) < 3 else None for _, c in done], 6, True)
+        chats = self.write(p, prompts, 6, greedy=True)
+        for m in messages:
+            for c in chats:
+                c.ids += p.template.closing(c.ids[-1]) + p.template.message(m)
+            p.converse(chats, lambda done: [None] * len(done), 6, True)
+        self.assertEqual([c.ids for c in chats], [c.ids for c in want])
+        self.assertEqual([[(r.start, r.end, r) for r in c.replies] for c in chats], [[(r.start, r.end, r) for r in c.replies] for c in want])
+
+    def test_a_mixture_of_experts_can_plan(self):
+        with tempfile.TemporaryDirectory() as d:
+            tiny_model(d, experts=True)
+            p = self.Policy(d, device="cpu", trainable=False, top_k=0)
+            prompts = self.ask(p, "find the year", "how many years apart were nolan and villeneuve born")
+            for c, prompt in zip(self.converse(p, prompts, lambda done: ["one two" if len(c.replies) < 2 else None for _, c in done], 6, True), prompts):
+                self.check_conversation(p, prompt, c, ["one two"], 6)
+
+    def test_all_experts_at_once(self):
+        from transformers import AutoModelForCausalLM
+
+        from rolemas import experts
+
+        with tempfile.TemporaryDirectory() as d:
+            tiny_model(d, experts=True)
+            library = AutoModelForCausalLM.from_pretrained(d).eval()
+            p = self.Policy(d, device="cpu", trainable=False, top_k=0)
+            self.assertEqual(sum(isinstance(m, experts.Experts) for m in p.model.modules()), 2)
+            ids = torch.randint(3, len(SPECIALS) + len(WORDS), (3, 11))
+            with torch.no_grad():
+                want = library(ids).logits
+                for few in (1024, 0):           # at once, and one expert after the other
+                    with patch.object(experts, "FEW", few):
+                        self.assertTrue(torch.allclose(p.model(ids).logits, want, atol=1e-5))
+
+    def test_a_parked_model_writes_the_same(self):
+        prompts = ["find the year", "how many years apart were nolan and villeneuve"]
+        want, got = [[c.ids for c in self.write(p, self.ask(p, *prompts), 6, greedy=True)]
+                     for p in (self.policy(trainable=False), self.policy(trainable=False, parked=True))]
+        self.assertEqual(got, want)
+        with self.assertRaises(AssertionError):
+            self.policy(trainable=True, parked=True)
 
     def test_running_out_of_memory_only_costs_time(self):
         p = self.policy(trainable=False)
@@ -164,7 +221,7 @@ class PolicyTest(unittest.TestCase):
         prompt, = self.ask(p, "find the year")
         n, seen = 3000, []
         torch.manual_seed(3)
-        chats = p.converse([prompt] * n, lambda done: ["one two" if len(c.replies) == 1 else None for _, c in done], 1)
+        chats = self.converse(p, [prompt] * n, lambda done: ["one two" if len(c.replies) == 1 else None for _, c in done], 1)
         for k in (0, 1):                    # the first token of the first reply, and of the reply to the next message
             by_context = {}
             for c in chats:
@@ -201,9 +258,30 @@ class PolicyTest(unittest.TestCase):
         self.assertAlmostEqual(got[0], ref, places=4)
         self.assertLess(got[0], got[1])                                   # a longer completion is less likely
 
+    def test_prompts_that_begin_alike_get_the_same_scores(self):
+        from rolemas import policy
+
+        p, rng = self.policy(trainable=False), random.Random(1)
+        words = lambda n: " ".join(rng.choice(WORDS) for _ in range(n))  # noqa: E731
+        prompts, alike = [], []
+        for g, n in enumerate((1, 9, 6)):                                 # reports of three trajectories
+            head, reports = "question " + words(5), [words(rng.randint(3, 30)) for _ in range(n)]
+            sets = [reports[:t] for t in range(n + 1)] + [reports[:k] + reports[k + 1:] for k in range(n)]
+            prompts += self.ask(p, *[" ".join([head] + kept) for kept in sets])
+            alike += [g] * len(sets)
+        answers = ["answer 1970" if g else "3" for g in alike]
+        want = p.logprob(prompts, answers)
+        for gen_tokens in (10 ** 6, 400):                                  # all at once, and in small batches
+            p.gen_tokens = gen_tokens
+            with patch.object(policy, "WORTH_SHARING", 20), patch.object(p, "_score", wraps=p._score) as plain:
+                got = p.logprob(prompts, answers, alike)
+            self.assertEqual(len(plain.call_args.args[0]), 3)              # only the small group is read in full
+            for a, b in zip(got, want):
+                self.assertAlmostEqual(a, b, places=4)
+
     def conversation(self, p):
         """A conversation of three replies with a reading before each of them, two more at other places, and a plain one."""
-        c, = p.converse(self.ask(p, "find the year"), lambda done: ["one two three" if len(c.replies) < 3 else None for _, c in done], 5)
+        c, = self.converse(p, self.ask(p, "find the year"), lambda done: ["one two three" if len(c.replies) < 3 else None for _, c in done], 5)
         g = len(p.template.generation)
         suffixes = [p.template.message(t) for t in ("plan line one", "how many years apart were nolan and villeneuve born", "plan")]
         reads = [Read(r.start - g, suffixes[k], 0.1 * k) for k, r in enumerate(c.replies)]
@@ -304,6 +382,11 @@ class PolicyTest(unittest.TestCase):
             self.assertEqual(stats["epochs"], 2)
             self.assertTrue(math.isfinite(stats["grad_norm"]))
         self.assertEqual(p.update([ctx], max_seq_tokens=5)["skipped"], 1)
+        # a reply whose credit is exactly 0 (DONE) still counts as one of the replies the loss is averaged over
+        one = [self.sample(p, prompt, "answer 1970", 1.0)]
+        with patch.object(p, "_step", return_value=0.0):
+            alone, among = p.update(one, epochs=1), p.update(one + [self.sample(p, prompt, "plan", 0.0)], epochs=1)
+        self.assertAlmostEqual(among["loss_pi"], alone["loss_pi"] / 2, places=5)
 
     def test_save_and_load(self):
         p = self.policy()

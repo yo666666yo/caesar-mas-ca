@@ -132,10 +132,40 @@ class KVCache:
         return last
 
 
+class Trunk:
+    """Keys and values of one text that many others begin with. What the others add is read on top of it, many at a time, and
+    nothing of that is kept."""
+
+    def __init__(self, body, ids: Sequence[int], device):
+        cache = KVCache(device)
+        cache.rearrange([0], len(ids))
+        cache.read(body, [ids], 0)
+        self.keys, self.values, self.device, self.columns = cache.keys, cache.values, device, len(ids)
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        return self.columns
+
+    def update(self, key, value, layer_idx, cache_kwargs=None):
+        """Called by the attention layers."""
+        return tuple(torch.cat([old[:, :, :self.columns].expand(new.shape[0], -1, -1, -1), new], 2)
+                     for old, new in ((self.keys[layer_idx], key), (self.values[layer_idx], value)))
+
+    def read(self, body, cuts: Sequence[int], texts: Sequence[Sequence[int]], pad: int):
+        """Hidden states of every text, read after the first `cut` tokens of the trunk: rows x columns, padded at the end."""
+        self.columns, m = max(cuts), max(len(t) for t in texts)
+        ids = torch.tensor([list(t) + [pad] * (m - len(t)) for t in texts], device=self.device)
+        cut = torch.tensor(cuts, device=self.device)[:, None]
+        begin = torch.arange(self.columns, device=self.device)[None] < cut
+        own = torch.ones((m, m), dtype=torch.bool, device=self.device).tril()
+        mask = torch.cat([begin[:, None, None, :].expand(-1, 1, m, -1), own.expand(len(texts), 1, -1, -1)], 3)
+        return body(input_ids=ids, attention_mask=mask, position_ids=cut + torch.arange(m, device=self.device)[None],
+                    past_key_values=self, use_cache=True).last_hidden_state
+
+
 # ---- conversations ---------------------------------------------------------------------------------------------------------
 def converse(model, chats: List[Conversation], act: Callable, max_new: int, greedy: bool, budget: int) -> int:
-    """Write every conversation to its end; see the top of this file and team.py for `act`. model: a policy.Policy. Returns the
-    budget, which is lowered when the memory turns out to be too small."""
+    """Go on with every conversation, in place, until it is over; see the top of this file and team.py for `act`. model: a
+    policy.Policy. Returns the budget, which is lowered when the memory turns out to be too small."""
     begun = [len(c.ids) for c in chats]             # where the reply that is being written starts
     over = [False] * len(chats)
 

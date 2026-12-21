@@ -4,9 +4,10 @@ The Planner, the Workers and the frozen Aggregator (trainable=False) are three i
 Workers also produces the reading: two reserved vocabulary entries are never sampled, and the difference of their logits at
 the end of a reading context is the reading (the SAPO parameterisation). There is no critic network.
 
-    converse(prompts, act, max_new, greedy)     writes whole conversations: temperature / top-k sampling, reserved tokens
+    converse(chats, act, max_new, greedy)       goes on with conversations: temperature / top-k sampling, reserved tokens
                                                 suppressed, keys and values cached between the replies (decoding.py)
-    logprob(prompts, completions)               log-probability of a text under the plain model (team score)
+    logprob(prompts, completions, alike)        log-probability of a text under the plain model (team score); what prompts
+                                                have in common is read once
     sample_logprob(prompts, token_ids)          log-probability of tokens under the sampling distribution (checks, tests)
     read(samples)                               the readings of every sample, forward only
     update(samples, ...)                        PPO clipped objective under the sampling distribution + reading regression
@@ -30,11 +31,13 @@ from unittest.mock import patch
 import torch
 
 from . import decoding
+from .experts import stack_experts
 from .policy_batches import budget_batches
 from .sequences import Conversation, Sample, Template
 
 MASTER_FILE = "master_fp32.pt"
 MASK_CELLS = 600_000_000        # rows x length x length of one attention mask: two rows of 16k tokens
+WORTH_SHARING = 4096            # tokens that must be saved before prompts are read in two parts
 
 
 @contextmanager
@@ -60,13 +63,19 @@ def explicit_kv_sdpa(enabled: bool = True):
         yield
 
 
+def common_beginning(a: Sequence[int], b: Sequence[int]) -> int:
+    n = min(len(a), len(b))
+    return next((i for i in range(n) if a[i] != b[i]), n)
+
+
 class Policy:
     def __init__(self, model_path: str, lr: float = 1e-6, seed: int = 0, device: str = "cuda",
                  offload: bool = False, grad_ckpt: bool = True, weight_decay: float = 0.0,
                  train_tokens: int = 16384, gen_tokens: int = 128_000, row_budget: int = 3072,
                  trainable: bool = True, readout_plus: str = "<|box_start|>", readout_minus: str = "<|box_end|>",
                  readout_scale: float = 1.0, temperature: float = 1.0, top_k: int = 20,
-                 enable_thinking: bool = False, explicit_kv: bool = True):
+                 enable_thinking: bool = False, explicit_kv: bool = True, parked: bool = False):
+        """parked (inference only): the weights wait in CPU memory and are on the GPU only while converse() runs."""
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         torch.manual_seed(seed)
@@ -75,9 +84,13 @@ class Policy:
             self.tok.pad_token = self.tok.eos_token
         dtype = torch.bfloat16 if str(device).startswith("cuda") else torch.float32
         try:
-            self.model = AutoModelForCausalLM.from_pretrained(model_path, dtype=dtype).to(device)
+            self.model = AutoModelForCausalLM.from_pretrained(model_path, dtype=dtype)
         except TypeError:       # transformers older than 4.56 names the argument torch_dtype
-            self.model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=dtype).to(device)
+            self.model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=dtype)
+        if not trainable:
+            stack_experts(self.model)
+        if not parked:
+            self.model.to(device)
         self.body = self.model.base_model
         self.head = self.model.get_output_embeddings()
         self.device, self.offload, self.trainable = device, offload, trainable
@@ -110,6 +123,15 @@ class Policy:
             for p in self.params:
                 p.requires_grad_(False)
             self.model.eval()
+        self.home = None
+        if parked:
+            assert not trainable, "only a model that is not trained can be parked"
+            pin = torch.cuda.is_available()
+            self.home = [p.data.pin_memory() if pin else p.data for p in self.params]
+            for p, home in zip(self.params, self.home):
+                p.data = home
+            for b in self.model.buffers():
+                b.data = b.data.to(device)
 
     def _single_token(self, token: str) -> int:
         ids = self.tok(token, add_special_tokens=False)["input_ids"]
@@ -178,14 +200,27 @@ class Policy:
         return out
 
     # ---- generation -------------------------------------------------------------------------------------------
+    @contextmanager
+    def _on_the_gpu(self):
+        if self.home is None:
+            yield
+            return
+        torch.cuda.empty_cache()
+        for p, home in zip(self.params, self.home):
+            p.data = home.to(self.device, non_blocking=True)
+        try:
+            yield
+        finally:
+            for p, home in zip(self.params, self.home):
+                p.data = home
+            torch.cuda.empty_cache()
+
     @torch.no_grad()
-    def converse(self, prompts: Sequence[str], act: Callable, max_new: int, greedy: bool = False) -> List[Conversation]:
-        """Every prompt opens a conversation, which goes on until act() has no further message for it (team.py)."""
-        chats = [Conversation(self.encode(p)) for p in prompts]
+    def converse(self, chats: Sequence[Conversation], act: Callable, max_new: int, greedy: bool = False) -> None:
+        """Every conversation goes on, in place, until act() has no further message for it (team.py)."""
         self.model.eval()
-        with decoding.with_cached_attention(self.model):
-            self.gen_tokens = decoding.converse(self, chats, act, max_new, greedy, self.gen_tokens)
-        return chats
+        with self._on_the_gpu(), decoding.with_cached_attention(self.model):
+            self.gen_tokens = decoding.converse(self, list(chats), act, max_new, greedy, self.gen_tokens)
 
     def next_tokens(self, hidden, greedy: bool):
         logits = self._sampling_logits(hidden)
@@ -279,11 +314,53 @@ class Policy:
             del hidden
         return out
 
-    def logprob(self, prompts: Sequence[str], completions: Sequence[str]) -> List[float]:
+    def logprob(self, prompts: Sequence[str], completions: Sequence[str], alike: Optional[Sequence[int]] = None) -> List[float]:
         """Log-probability of a given text under the plain model (temperature 1, no truncation). This is the team
-        score's "probability of the reference answer"; it is NOT the probability of a sampled action."""
-        return self._score([(self.encode(p), self.encode(c)) for p, c in zip(prompts, completions)],
-                           self._raw_logprobs)
+        score's "probability of the reference answer"; it is NOT the probability of a sampled action.
+
+        alike: a number per prompt. Prompts with the same number begin alike (the reports of one trajectory, after each round and
+        with one of them left out); the longest is read once, and of the others only what comes after the common beginning."""
+        seqs = [(self.encode(p), self.encode(c)) for p, c in zip(prompts, completions)]
+        groups: Dict[int, List[int]] = {}
+        for i, a in enumerate(alike if alike is not None else range(len(seqs))):
+            groups.setdefault(a, []).append(i)
+        out, rest = [0.0] * len(seqs), []
+        for index in groups.values():
+            trunk = max((seqs[i][0] for i in index), key=len)
+            cuts = {i: min(common_beginning(seqs[i][0], trunk), len(seqs[i][0]) - 1) for i in index}
+            if sum(cuts.values()) - max(cuts.values()) < WORTH_SHARING:
+                rest += index
+                continue
+            for i, value in self._score_on_trunk(trunk, seqs, cuts):
+                out[i] = value
+        for i, value in zip(rest, self._score([seqs[i] for i in rest], self._raw_logprobs)):
+            out[i] = value
+        return out
+
+    @torch.no_grad()
+    def _score_on_trunk(self, trunk: List[int], seqs, cuts: Dict[int, int]) -> List[Tuple[int, float]]:
+        out = []
+        self.model.eval()
+        with decoding.with_cached_attention(self.model):
+            begin = decoding.Trunk(self.body, trunk[:max(cuts.values())], self.device)
+            size = lambda i: len(seqs[i][0]) + len(seqs[i][1]) - cuts[i]  # noqa: E731
+            todo = sorted(cuts, key=lambda i: -size(i))
+            while todo:
+                n = 1
+                while n < len(todo):
+                    width = size(todo[0]) + max(cuts[i] for i in todo[:n + 1])
+                    if (n + 1) * width > self.gen_tokens or (n + 1) * size(todo[0]) * width > MASK_CELLS:
+                        break
+                    n += 1
+                chunk, todo = todo[:n], todo[n:]
+                hidden = begin.read(self.body, [cuts[i] for i in chunk], [(seqs[i][0] + seqs[i][1])[cuts[i]:] for i in chunk],
+                                    self.tok.pad_token_id)
+                for b, i in enumerate(chunk):
+                    prompt, completion = seqs[i]
+                    at = len(prompt) - cuts[i] - 1              # the hidden state before a token predicts it
+                    lp = self._raw_logprobs(hidden[b, at:at + len(completion)], torch.tensor(completion, device=self.device))
+                    out.append((i, float(lp.double().sum())))
+        return out
 
     def sample_logprob(self, prompts: Sequence[str], token_ids: Sequence[Sequence[int]]) -> List[float]:
         """Log-probability that converse() samples exactly these tokens after the prompt; -inf when the truncated
@@ -340,7 +417,7 @@ class Policy:
             elif replies or s.reads:
                 kept.append(Sample(s.role, s.ids, replies, s.reads))
         count_pi, count_v = sum(len(s.replies) for s in kept), sum(len(s.reads) for s in kept)
-        n_pi, n_v = max(1, count_pi), max(1, count_v)
+        n_pi, n_v = max(1, sum(len(s.replies) for s in samples)), max(1, count_v)       # a credit of exactly 0 (DONE) counts, too
         n_tokens = [sum(e - a for a, e, _ in s.replies) for s in kept]
         batches = self._batches(kept, self.train_tokens, rows=n_tokens)
         old: Dict[int, torch.Tensor] = {}           # per micro-batch: log-probabilities before the update

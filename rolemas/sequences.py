@@ -37,6 +37,9 @@ class Conversation:
     ids: List[int]
     replies: List[Reply] = field(default_factory=list)
 
+    def fork(self) -> "Conversation":
+        return Conversation(list(self.ids), list(self.replies))
+
 
 class Template:
     """The pieces of a chat template that a growing conversation is made of, as tokens.

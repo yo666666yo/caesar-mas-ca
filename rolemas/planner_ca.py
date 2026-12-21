@@ -1,30 +1,45 @@
-"""Planner credit: how much better a plan does than the other plans written from the same state.
+"""Planner credit: how much better a plan does than what else could have been done from the same state.
 
-The Planner writes up to two plans per trajectory. For a question it samples G first-round plans, each is executed once, and
-every first-round outcome is continued by B second-round plans (or DONE), each executed once.
+The Planner writes in rounds. In every round it is shown what came of the previous ones and writes another plan, or DONE. A
+question gets G root trajectories. On its way a root may be split in two: before the Planner writes a round, a coin decides
+whether this decision is sampled twice, and both halves then go on independently (team.run_team).
 
-1. Each round is compared within its own state. A first-round plan is compared with the other first-round plans of the
-   question, by the FINAL team score averaged over its continuations: a plan that only finds out what the second round needs
-   is paid for what comes of it. A second-round plan is compared with the other continuations of the same first-round outcome,
-   so nothing that the first round achieved or missed enters its credit. DONE is a continuation like any other: its final
-   score is the score after the first round. The credit is shared by all the tokens of the plan, the stop included.
+1. The return. A trajectory that ends after round K has the return  gamma^(K-1) * S_K,  with S_t = the frozen Aggregator's
+   probability of the reference answer from the reports of rounds 1..t. Every further round costs the share 1 - gamma of the
+   score, so it is worth sending out only if it is expected to raise the score by more than that. A fixed price per round would
+   be larger than any gain where scores are a few hundredths, and nobody would be sent out.
 
 2. Remove each Worker's luck. S_k is the team score when the Aggregator reads the report of Worker k and nothing else (the
    score without any report if the report was discarded). E_k is what the Worker's model expects S_k to be before the Worker
-   starts (S_k with a hat in the paper). D_k = S_k - E_k then estimates how much better than usual the Worker did this time.
-   S_k is computed with the reference answer, not predicted: a Worker cannot tell whether what it found is right. E_k has to
-   be learned, and it must be subtracted, because a high S_k is partly the merit of a good subtask. The corrected scores are
+   starts (S_k with a hat in the paper). S_k - E_k then estimates how much better than usual the Worker did this time; D_t is
+   the sum over the Workers of round t. S_k is computed with the reference answer, not predicted: a Worker cannot tell whether
+   what it found is right. E_k has to be learned, and it must be subtracted, because a high S_k is partly the merit of a good
+   subtask. The value of stopping after round t is
 
-       first round    Y1[i]    = mean_b S[i][b]  -  beta * ( sum_k D[i][k]  +  mean_b sum_k D[i][b][k] )
-       second round   Y2[i][b] = S[i][b]         -  beta * sum_k D[i][b][k]
+       W_t = gamma^(t-1) * S_t  -  beta * sum_{u <= t} gamma^(u-1) * D_u
 
-   with S = the frozen Aggregator's probability of the reference answer. beta is a least-squares slope fitted on past batches
-   only (BetaEstimator). The subtraction leaves the expected score of a plan unchanged as long as E_k is the mean of S_k for
-   every subtask; BucketCalibrator checks this per type of subtask (there is one per round), re-centres the expectations of a
-   type that has drifted and shrinks beta while it does.
+   and W_K is the corrected return. The luck of a round is discounted by the number of that round, not by the last one: when
+   the Planner stops depends on how lucky the Workers were, so gamma^(K-1) * D_u does not average out, gamma^(u-1) * D_u does.
+   beta is a least-squares slope fitted on past batches only (BetaEstimator). The subtraction leaves the expected return of a
+   plan unchanged as long as E_k is the mean of S_k for every subtask; BucketCalibrator checks this per type of subtask,
+   re-centres the expectations of a type that has drifted and shrinks beta while it does.
 
-With the continuations weighted 1/B (credit.py), the two credits together give an unbiased gradient of the expected final
-score: tests/test_planner_ca.py checks this by enumerating every outcome of a small two-round problem.
+3. Compare within one state. The credit of the plan of round t is W_K (its mean over both halves when the split came later)
+   minus
+
+       round 1            the mean W_K of the other roots of the question: a plan that only finds out what later rounds need
+                          is paid for what comes of it
+       the split round    W_K of the other half, which went on from the same state
+       any other round    W_{t-1}, the value of stopping instead. DONE then has credit 0, and a plan is credited with what it
+                          and the rounds after it add
+
+   Each of these depends on the state but not on the plan, so nothing that earlier rounds achieved or missed enters the credit.
+   The credit is shared by all the tokens of the reply, the stop included.
+
+A split trajectory counts half for each half (credit.py). The credits together then give an unbiased gradient of the expected
+return: tests/test_planner_ca.py checks this by enumerating every outcome of a small problem with three rounds. The coin must be
+thrown before the decision: choosing the split among the decisions a finished trajectory has gone through would favour short
+ones, and the reference would depend on the plan after all.
 
 This module is plain Python (no numpy, no torch) so that the estimator can be unit-tested anywhere.
 """
@@ -33,10 +48,11 @@ from __future__ import annotations
 import bisect
 import math
 from collections import deque
-from typing import Dict, List, Sequence, Tuple
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Tuple
 
 
-# ---- corrected score and group-relative credit ---------------------------------------------------------------
+# ---- return, value of stopping, credit -------------------------------------------------------------------------
 def group_relative(values: Sequence[float]) -> List[float]:
     """value_g minus the mean of the other G - 1 values."""
     n = len(values)
@@ -46,37 +62,77 @@ def group_relative(values: Sequence[float]) -> List[float]:
     return [v - (total - v) / (n - 1) for v in values]
 
 
-def first_round_parts(final: Sequence[Sequence[float]], stop: Sequence[float], d1: Sequence[float],
-                      d2: Sequence[Sequence[float]], target: str = "final") -> Tuple[List[float], List[float]]:
-    """(score, summed luck) of the first-round plans of one question; Y1 = score - beta * luck.
+@dataclass
+class Path:
+    """One trajectory. scores[t], luck[t]: the team score after round t and the summed luck of the Workers of round t;
+    decisions: how often the Planner wrote, one more than there are rounds when it wrote DONE."""
+    scores: List[float]
+    luck: List[float]
+    decisions: int
 
-    final[i][b]   team score at the end of continuation b of plan i          stop[i]   team score after the first round
-    d1[i]         summed luck D of the Workers of plan i                      d2[i][b]  ... of continuation b
-    target="stop" is the ablation that judges a first-round plan by the score right after the first round."""
+    def discounted(self, gamma: float) -> Tuple[float, float]:
+        """(return, luck) at the end; the corrected return is return - beta * luck."""
+        return gamma ** (len(self.scores) - 1) * self.scores[-1], sum(gamma ** t * d for t, d in enumerate(self.luck))
+
+    def values(self, beta: float, gamma: float) -> List[float]:
+        """W: the value of stopping after round t."""
+        out, luck = [], 0.0
+        for t, (s, d) in enumerate(zip(self.scores, self.luck)):
+            luck += gamma ** t * d
+            out.append(gamma ** t * s - beta * luck)
+        return out
+
+
+@dataclass
+class Root:
+    """One root trajectory: its path, or two paths that agree in all rounds before `split`, the decision taken twice."""
+    paths: List[Path]
+    split: Optional[int] = None
+
+
+@dataclass
+class Credit:
+    path: int           # 0 or 1; decisions before the split are listed for path 0 only
+    decision: int       # 0: the plan of round 1
+    value: float
+    weight: float       # the share of the root trajectory that this decision stands for
+
+
+def first_round_parts(root: Root, gamma: float, target: str = "final") -> Tuple[float, float]:
+    """(return, luck) that the plan of round 1 is judged by. target="stop" is the ablation that judges it by the score right
+    after round 1."""
     if target == "stop":
-        return list(stop), list(d1)
-    return [sum(f) / len(f) for f in final], [a + sum(d) / len(d) for a, d in zip(d1, d2)]
+        return root.paths[0].scores[0], root.paths[0].luck[0]
+    parts = [p.discounted(gamma) for p in root.paths]
+    return sum(r for r, _ in parts) / len(parts), sum(d for _, d in parts) / len(parts)
 
 
-def plan_credits(final: Sequence[Sequence[float]], stop: Sequence[float], d1: Sequence[float], d2: Sequence[Sequence[float]],
-                 beta: float, target: str = "final") -> Tuple[List[float], List[List[float]]]:
-    """Credits of one question: (first round [i], second round [i][b]). Arguments as in first_round_parts.
-
-    With a single continuation there is no second plan from the same state to compare with; its credit is then the gain over
-    stopping after the first round (the ablation without branching)."""
-    scores, diffs = first_round_parts(final, stop, d1, d2, target)
-    first = group_relative([s - beta * d for s, d in zip(scores, diffs)])
-    second = []
-    for f, d, s in zip(final, d2, stop):
-        y = [a - beta * b for a, b in zip(f, d)]
-        second.append(group_relative(y) if len(y) > 1 else [y[0] - s])
-    return first, second
+def plan_credits(roots: Sequence[Root], beta: float, gamma: float, target: str = "final") -> List[List[Credit]]:
+    """The credit of every reply of the Planner to one question, root by root."""
+    parts = [first_round_parts(root, gamma, target) for root in roots]
+    first = group_relative([r - beta * d for r, d in parts])
+    out = []
+    for root, a in zip(roots, first):
+        values = [p.values(beta, gamma) for p in root.paths]
+        share = 1.0 / len(values)
+        mean_end = sum(v[-1] for v in values) * share
+        credits = [Credit(0, 0, a, 1.0)]
+        for i, (path, v) in enumerate(zip(root.paths, values)):
+            for t in range(1, path.decisions):
+                if root.split is None or t > root.split:
+                    credits.append(Credit(i, t, v[-1] - v[t - 1], share))
+                elif t == root.split:
+                    credits.append(Credit(i, t, v[-1] - values[1 - i][-1], share))
+                elif i == 0:
+                    credits.append(Credit(0, t, mean_end - v[t - 1], 1.0))
+        out.append(credits)
+    return out
 
 
 # ---- beta: least squares on past batches -----------------------------------------------------------------------
 class BetaEstimator:
-    """beta = sum(s * d) / sum(d * d) over the last `window` updates, where s and d are the score and the summed luck of a
-    first-round plan (first_round_parts), both centred within their question. Both rounds use this beta. It is 0 until
+    """beta = sum(s * d) / sum(d * d) over the last `window` updates, where s and d are the return and the luck of a
+    first-round plan (first_round_parts), both centred within their question. All rounds use this beta. It is 0 until
     `warmup` updates have been seen and is clipped to [0, beta_max]. The current batch is added only after its credit has been
     computed, so beta never depends on the samples it is applied to.
 
@@ -98,7 +154,7 @@ class BetaEstimator:
         return min(max(sd / dd, 0.0), self.beta_max)
 
     def add(self, scores: Sequence[Sequence[float]], diffs: Sequence[Sequence[float]]) -> None:
-        """scores[p][i], diffs[p][i]: score and summed luck of first-round plan i of question p."""
+        """scores[p][i], diffs[p][i]: return and luck of first-round plan i of question p."""
         sd = dd = 0.0
         for s_row, d_row in zip(scores, diffs):
             if len(s_row) < 2:

@@ -1,6 +1,5 @@
 {
-  "_comment": "One round only, with as many Worker executions as two rounds (G = 12 plans of at most 4 lines). Evaluate it with the same file.",
+  "_comment": "One round only, with G = 12 plans per question. Evaluate it with the same file.",
   "rounds": 1,
-  "branches": 1,
   "plans_per_question": 12
 }

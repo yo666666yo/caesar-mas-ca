@@ -41,14 +41,15 @@ def main():
         ba, bca = (b or {}).get("greedy_accuracy"), (bc or {}).get("greedy_accuracy")
         cells += [pct(ba), pct(bca), pct(ba - bca if ba is not None and bca is not None else None)]
         print("{:26s} | {} {} {} {} {} {} | {} {} {}".format(name, *cells))
-    print("\nWhat the second round adds: accuracy after the first round -> final (share of questions with a second round)")
+    print("\nAccuracy if the team had to stop after round 1, 2, 4, 8, and at the end (rounds on average)")
     for key, name in systems:
         cells = []
         for b in benches:
             r = load(root, "{}_{}_decompose".format(b, key)) or {}
-            cells += [pct(r.get("greedy_first_round_accuracy")), pct(r.get("greedy_accuracy")),
-                      pct((r.get("greedy_second_round") or {}).get("sent_out"))]
-        print("{:26s} | GAIA {} -> {} ({}) | BrowseComp {} -> {} ({})".format(name, *cells))
+            curve = r.get("greedy_accuracy_after_round") or {}
+            cells.append(" ".join(pct(curve[m]) for m in sorted(curve, key=int)) or pct(None))
+            cells.append("{:.1f}".format(r["greedy_rounds"]["mean"]) if r.get("greedy_rounds") else "--")
+        print("{:26s} | GAIA {} ({}) | BrowseComp {} ({})".format(name, *cells))
 
 
 if __name__ == "__main__":

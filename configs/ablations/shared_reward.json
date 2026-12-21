@@ -1,5 +1,5 @@
 {
-  "_comment": "Every role and every step receives the final team score relative to the other trajectories of the question, in both rounds (as in MATPO / WideSeek-R1).",
+  "_comment": "Every role and every step receives the return of the trajectory relative to the others of the question, in all rounds (as in MATPO / WideSeek-R1).",
   "planner_credit": "shared",
   "worker_credit": "shared"
 }

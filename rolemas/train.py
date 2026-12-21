@@ -10,12 +10,12 @@ never updated. So the team before training is exactly the WideSeek-R1-4b row of 
 is answered and scored by the same Aggregator. Planner samples update the Planner model; Worker samples and the regression
 of the readings update the Worker model.
 
-Per update: P questions; for each the Planner writes G first-round plans, every plan is executed once, and every outcome is
-continued by B second-round plans (or DONE), each executed once (sampling). Then, with forward passes only
-(rolemas/credit.py): the team scores, the leave-one-out contribution of every report, its score on its own, the readings, the
-step-level Worker credit, and the credit of the Planner in each round. One clipped update on every reply of the Planner and
-every Worker step, plus the regression of the readings. After the first update the run prints how many steps the Workers took,
-how long their conversations are, and how long the rest will take.
+Per update: P questions; for each the team starts G times and works for up to cfg.rounds rounds, until the Planner writes DONE;
+on its way every trajectory may be split in two (sampling, rolemas/team.py). Then, with forward passes only
+(rolemas/credit.py): the team scores after every round, the leave-one-out contribution of the reports, their scores on their
+own, the readings, the step-level Worker credit, and the credit of every decision of the Planner. One clipped update on every
+reply of the Planner and every Worker step, plus the regression of the readings. After the first update the run prints how many
+rounds the team worked, how many steps the Workers took, how long the conversations are, and how long the rest will take.
 
 Output: <out>/final_model/planner and <out>/final_model/worker. The Aggregator is not saved: it is the released model.
 
@@ -31,6 +31,7 @@ import os
 import shutil
 import time
 from pathlib import Path
+from random import Random
 
 from . import credit as CR
 from . import judge as J
@@ -54,9 +55,8 @@ def dev_eval(team, tools, rows, cfg, source, seed):
     torch.manual_seed(derive_seed("dev", seed))
     rollouts = [r for family in T.run_team(starts(rows), team, tools, cfg, source, greedy=True) for r in family]
     final = hits(rollouts, [r.answer_text for r in rollouts])
-    return {"accuracy_rule": mean(final), "accuracy_rule_first_round": mean(hits(rollouts, [r.first_answer for r in rollouts])),
-            "n": len(rows), "lines_mean": mean(len(r.blocks) for r in rollouts),
-            "second_round_sent": mean(len(r.rounds) > 1 and not r.rounds[1].done for r in rollouts),
+    return {"accuracy_rule": mean(final), "accuracy_rule_first_round": mean(hits(rollouts, [r.answers[0] for r in rollouts])),
+            "n": len(rows), "workers_mean": mean(len(r.blocks) for r in rollouts), "rounds_mean": mean(len(r.rounds) for r in rollouts),
             "tool_calls_mean": mean(b.tool_calls for r in rollouts for b in r.blocks),
             "by_qid": {r.qid: h for r, h in zip(rollouts, final)}}
 
@@ -69,7 +69,7 @@ def update_models(models, samples, cfg):
         try:
             out[name] = model.update([s for s in samples if s.role == name], clip_eps=cfg.clip_eps, epochs=cfg.ppo_epochs,
                                      value_coef=cfg.value_coef, max_grad_norm=cfg.max_grad_norm,
-                                     max_seq_tokens=cfg.max_seq_tokens)
+                                     max_seq_tokens=cfg.max_plan_tokens if name == "planner" else cfg.max_seq_tokens)
         except FloatingPointError as exc:
             out[name] = {"failed": repr(exc)}
     return out
@@ -82,21 +82,24 @@ def save_models(models, path, with_master=False):
 
 
 def sample_record(r):
-    return {"qid": r.qid, "gold": r.gold, "first_answer": r.first_answer, "first_score": r.first_score,
-            "answer": r.answer_text, "score": r.score,
-            "rounds": [{"reply": str(rd.text), "plan": rd.lines, "uses": rd.uses, "done": rd.done, "meta": rd.meta,
+    return {"qid": r.qid, "gold": r.gold, "answers": r.answers, "scores": r.scores, "ended": r.ended, "split": r.split,
+            "replies": [str(reply) for reply in r.chat.replies],
+            "rounds": [{"plan": rd.lines, "uses": rd.uses, "meta": rd.meta,
                         "workers": [{"subtask": b.subtask, "status": b.status, "forced": b.forced, "contribution": b.contribution,
                                      "alone": b.alone, "expected": b.expected, "readings": b.readings, "advantages": b.advantages,
                                      "steps": [[s.kind, s.completion, s.completion.stopped] for s in b.steps]}
                                     for b in rd.blocks]} for rd in r.rounds]}
 
 
-def describe_workers(info, rec, left):
-    """Printed after the first update: how long the Workers really are, and what the rest of the run will take."""
+def describe_update(info, rec, left):
+    """Printed after the first update: how long the team and its Workers really work, and what the rest of the run will take."""
     steps, tokens, forced, n = info["steps"], info["tokens"], info["forced"], max(1, rec["workers_run"])
+    rounds, ended = info["rounds"], info["ended"]
+    print("  {:.1f} rounds on average (90% within {}, longest {}); ended by DONE {}, by the round limit {}, by the length of the Planner's "
+          "conversation {}".format(rounds["mean"], rounds["p90"], rounds["max"], ended["done"], ended["rounds"], ended["length"]))
     print("  {} Workers: {:.1f} steps on average (90% within {}, longest {}); conversations of {:.0f} tokens on average (90% within "
-          "{}, longest {})".format(rec["workers_run"], steps.get("mean", 0), steps.get("p90"), steps.get("max"),
-                                   tokens.get("mean", 0), tokens.get("p90"), tokens.get("max")))
+          "{}, longest {}); {} of them trained".format(rec["workers_run"], steps.get("mean", 0), steps.get("p90"), steps.get("max"),
+                                                       tokens.get("mean", 0), tokens.get("p90"), tokens.get("max"), info["workers_trained"]))
     print("  told to hand in: {:.0%} at the call limit, {:.0%} at the length limit; {} replies cut at the token limit".format(
         forced["calls"] / n, forced["length"] / n, info["worker_steps_cut"]))
     print("  generation {:.0f} s, credit {:.0f} s, update {:.0f} s, at most {} GB; about {:.0f} h for the {} updates that are left"
@@ -213,24 +216,26 @@ def main():
         ids = question_ids(len(train_rows), cfg.seed, u, P)
         for role in (team.planner, team.worker, team.aggregator):
             role.tokens = 0
-        families = T.run_team(starts([train_rows[i] for i in ids], G), team, tools, cfg, source, branches=cfg.branches)
+        families = T.run_team(starts([train_rows[i] for i in ids], G), team, tools, cfg, source,
+                              rng=Random(derive_seed("split", cfg.seed, u)))
         groups = [families[p * G:(p + 1) * G] for p in range(P)]
         rollouts = [r for family in families for r in family]
         t_gen = time.time() - t0
         t1 = time.time()
-        samples, info = CR.assign_credit(groups, models["worker"], aggregator, cfg, state, u)
+        samples, info = CR.assign_credit(groups, models["worker"], aggregator, cfg, state, u,
+                                         rng=Random(derive_seed("workers", cfg.seed, u)))
         t_credit = time.time() - t1
         t2 = time.time()
         upd = update_models(models, samples, cfg)
         skipped_in_row = skipped_in_row + 1 if any("failed" in v for v in upd.values()) else 0
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        final, n = hits(rollouts, [r.answer_text for r in rollouts]), len(rollouts) // P
+        final = {id(r): hit for r, hit in zip(rollouts, hits(rollouts, [r.answer_text for r in rollouts]))}
         workers = [ln.block for ln in CR.executed_lines(groups)]
         rec = {"update": u, "seed": cfg.seed, "qids": [train_rows[i]["qid"] for i in ids],
-               "accuracy_rule_sampled": mean(final),
-               "accuracy_rule_first_round": mean(hits(rollouts, [r.first_answer for r in rollouts])),
-               "questions_with_a_correct_answer": sum(1 for p in range(P) if max(final[p * n:(p + 1) * n]) > 0),
+               "accuracy_rule_sampled": mean(final.values()),
+               "accuracy_rule_first_round": mean(hits(rollouts, [r.answers[0] for r in rollouts])),
+               "questions_with_a_correct_answer": sum(any(final[id(r)] > 0 for family in group for r in family) for group in groups),
                "credit": info, "update_info": upd, "workers_run": len(workers),
                "gen_tokens": {name: getattr(team, name).tokens for name in ("planner", "worker", "aggregator")},
                "tool_calls_mean": mean(b.tool_calls for b in workers),
@@ -238,13 +243,13 @@ def main():
                "sec_update": round(time.time() - t2, 1), "sec_total": round(time.time() - t0, 1),
                "max_mem_gb": round(torch.cuda.max_memory_allocated() / 2 ** 30, 1) if torch.cuda.is_available() else 0}
         append_json(out / "log.jsonl", rec)
-        print("[u{}] S={:.3f} (first round {:.3f}) acc={:.3f} beta={:.2f} done={:.2f} gen={:.0f}s credit={:.0f}s total={:.0f}s".format(
+        print("[u{}] S={:.3f} (first round {:.3f}) acc={:.3f} beta={:.2f} rounds={:.1f} gen={:.0f}s credit={:.0f}s total={:.0f}s".format(
             u, info["score_mean"], info["first_score_mean"], rec["accuracy_rule_sampled"], info["beta"],
-            info.get("second_round", {}).get("done", 1.0), t_gen, t_credit, rec["sec_total"]), flush=True)
+            info["rounds"]["mean"], t_gen, t_credit, rec["sec_total"]), flush=True)
         if u == start:
-            describe_workers(info, rec, cfg.updates - u - 1)
+            describe_update(info, rec, cfg.updates - u - 1)
         if u == 0 or (u + 1) % 5 == 0:
-            for b, r in enumerate(families[0]):                 # the continuations of one first round
+            for b, r in enumerate(families[0]):                 # one trajectory, or the two halves of a split one
                 append_json(out / "samples.jsonl", dict(update=u, branch=b, **sample_record(r)))
         if skipped_in_row >= 3:
             (out / "stopped.json").write_text(json.dumps({"update": u, "reason": "three non-finite updates in a row",

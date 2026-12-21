@@ -1,38 +1,43 @@
-"""One or two rounds of Planner -> parallel Workers, answered by a frozen Aggregator, with every policy decision logged for
-credit assignment.
+"""Rounds of Planner -> parallel Workers -> frozen Aggregator, with every policy decision logged for credit assignment.
 
-  Planner     round 1: reads the question and writes at most max_lines subtasks, one per numbered line, then stops.
-              round 2: is shown the verified reports and the Aggregator's current answer, and replies DONE or with at most
-              max_lines new subtasks. A line that continues report N ends with "(uses report N)"; the tag is removed before
-              anybody else sees the line and only matters for the credit of the Worker behind report N.
-  Worker      one per line, in parallel, sees the question and its own line only, in both rounds. Each step it calls a tool
+  Planner     reads the question and writes at most max_lines subtasks, one per numbered line, then stops. After every round it is
+              shown, line by line, what came of its plan (the conclusion of each verified report) and the Aggregator's current
+              answer, and replies DONE or with new subtasks, for at most cfg.rounds rounds. All of this is one conversation. A
+              line that continues report r.k (round r, line k) ends with "(uses report r.k)"; the tag is removed before anybody
+              else sees the line and only matters for the credit of the Worker behind that report.
+  Worker      one per line, in parallel, sees the question and its own line only, in every round. Each step it calls a tool
               (<search> or <open>) or hands in its <report>, which must quote its evidence word for word.
-  Aggregator  a frozen model that always decodes greedily, so it adds no luck of its own. It reads the question and every
-              report so far that passed the evidence check and writes <answer>...</answer>.
+  Aggregator  a frozen model that always decodes greedily, so it adds no luck of its own. After every round it reads the
+              question and every report so far that passed the evidence check and writes <answer>...</answer>. Its answer after
+              the last round is the team's.
 
-In training the first round of every plan is continued several times (run_team, `branches`): the continuations share the
-first Round object, so its Workers run once and its reports are the same in all of them.
+In training a trajectory may be split in two on its way (run_team, `rng`): both halves share the Round objects up to there, so
+their Workers run once, and go on independently.
 
-Every model call is a conversation (sequences.py): a Planner or an Aggregator writes one reply to its prompt, a Worker writes
-one reply per step and is shown the result of each tool call in between. Its whole conversation stays one token sequence.
+Every model call is a conversation (sequences.py): the Planner writes one reply per round, a Worker one per step, the Aggregator
+one. What a model saw and wrote stays one token sequence.
 
 This module has no torch dependency. A model is any object with
     chat(messages) -> str                               the opening prompt of a conversation
-    converse(prompts, act, max_new, greedy)             writes every conversation to its end; act(done) receives the
-                                                        conversations whose reply has just been finished, as (index,
+    encode(text) -> tokens, clip(text, n) -> str        clip: the first n tokens of a text
+    template                                            the pieces of its chat template (sequences.Template)
+    converse(chats, act, max_new, greedy)               goes on with every conversation, in place, until it is over; act(done)
+                                                        receives the ones whose reply has just been finished, as (index,
                                                         conversation), and returns the next message of each, or None
-    clip(text, n) -> str                                the first n tokens of a text
 and the tools are an object with `search(queries, k)` and `open(ids, words)`.
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
+from random import Random
 from typing import Callable, Collection, Dict, List, Optional, Sequence, Tuple
 
 from . import evidence as E
 from . import prompts as PR
 from .sequences import Conversation, Read, Reply, Sample
+
+Ref = Tuple[int, int]           # (round, line) of a report, both counted from 0
 
 
 # ---- data ---------------------------------------------------------------------------------------------------------
@@ -74,45 +79,51 @@ class Block:
 
 @dataclass
 class Round:
-    """One reply of the Planner and the execution of its lines."""
-    chat: Optional[Conversation] = None                 # the Planner's prompt and its reply
-    lines: List[str] = field(default_factory=list)      # the subtasks, without their "(uses report N)" tags
-    uses: List[Tuple[int, ...]] = field(default_factory=list)   # per line: the first-round lines whose reports it continues
+    """One plan and its execution."""
+    text: Reply                                         # what the Planner wrote
+    lines: List[str] = field(default_factory=list)      # the subtasks, without their "(uses report r.k)" tags
+    uses: List[Tuple[Ref, ...]] = field(default_factory=list)       # per line: the earlier reports it continues
     blocks: List[Block] = field(default_factory=list)
-    done: bool = False                                  # second round: nobody was sent out again
     meta: Dict = field(default_factory=dict)
-
-    @property
-    def text(self) -> Reply:
-        """What the Planner wrote."""
-        return self.chat.replies[0]
 
 
 @dataclass
 class Rollout:
-    """One trajectory for one question. Continuations of the same first round hold the same Round object in rounds[0]."""
+    """One trajectory for one question. The two halves of a split trajectory hold the same Round objects up to the split."""
     qid: str
     question: str
     gold: str
+    chat: Optional[Conversation] = None                 # the Planner's conversation: one reply per round, and DONE
+    log: List[Dict] = field(default_factory=list)       # the same as messages
     rounds: List[Round] = field(default_factory=list)
-    first_answer: str = ""          # the Aggregator's answer after the first round
-    answer_text: str = ""           # ... and at the end
-    first_score: float = 0.0        # its probability of the reference answer after the first round
-    score: float = 0.0              # ... and at the end: the team score
-    meta: Dict = field(default_factory=dict)
+    answers: List[str] = field(default_factory=list)    # what the Aggregator wrote after each round
+    scores: List[float] = field(default_factory=list)   # its probability of the reference answer after each round (credit.py)
+    ended: str = ""                                     # done | rounds (limit) | length (of the Planner's conversation)
+    malformed: bool = False                             # ended by a reply that is neither DONE nor a plan
+    split: Optional[int] = None                         # the decision (0: the plan of round 1) that was sampled twice
 
     @property
     def blocks(self) -> List[Block]:
         return [b for rd in self.rounds for b in rd.blocks]
 
-    def reports(self, rounds: Optional[int] = None, without: Collection[Tuple[int, int]] = ()) -> List[Tuple]:
+    @property
+    def decisions(self) -> int:
+        """How often the Planner wrote."""
+        return len(self.rounds) + (self.ended == "done")
+
+    @property
+    def answer_text(self) -> str:
+        return self.answers[-1] if self.answers else ""
+
+    def reports(self, rounds: Optional[int] = None, without: Collection[Ref] = ()) -> List[Tuple]:
         """(round, line, subtask, report) of the reports shown to the Aggregator, of all rounds or of the first `rounds`;
-        `without`: (round, line) pairs to leave out."""
+        `without`: the ones to leave out."""
         return [(t, k, b.subtask, b.report) for t, rd in enumerate(self.rounds[:rounds])
                 for k, b in enumerate(rd.blocks) if b.visible and (t, k) not in without]
 
-    def fork(self, n: int) -> List["Rollout"]:
-        return [replace(self, rounds=list(self.rounds), meta=dict(self.meta)) for _ in range(n)]
+    def fork(self) -> "Rollout":
+        return replace(self, chat=self.chat.fork(), log=list(self.log), rounds=list(self.rounds), answers=list(self.answers),
+                       scores=list(self.scores))
 
 
 class Role:
@@ -120,21 +131,24 @@ class Role:
 
     def __init__(self, model, max_new: int = 0):
         self.model, self.max_new, self.tokens = model, max_new, 0
+        self.thinks = getattr(model, "enable_thinking", False)
 
-    def chat(self, messages: List[Dict]) -> str:
-        return self.model.chat(messages)
+    def open(self, messages: List[Dict]) -> Conversation:
+        return Conversation(list(self.model.encode(self.model.chat(messages))))
 
-    def clip(self, text: str, n: int) -> str:
-        return self.model.clip(text, n)
+    def tell(self, chat: Conversation, message: str) -> None:
+        """The next message of a conversation whose last reply is finished."""
+        chat.ids += self.model.template.closing(chat.ids[-1]) + self.model.template.message(message)
 
-    def converse(self, prompts: List[str], act: Callable, max_new: int, greedy: bool = False) -> List[Conversation]:
-        chats = self.model.converse(prompts, act, self.max_new or max_new, greedy) if prompts else []
-        self.tokens += sum(r.n_tokens for c in chats for r in c.replies)
-        return chats
+    def converse(self, chats: List[Conversation], act: Callable, max_new: int, greedy: bool = False) -> None:
+        if chats:
+            before = sum(r.n_tokens for c in chats for r in c.replies)
+            self.model.converse(chats, act, self.max_new or max_new, greedy)
+            self.tokens += sum(r.n_tokens for c in chats for r in c.replies) - before
 
-    def ask(self, prompts: List[str], max_new: int, greedy: bool = False) -> List[Conversation]:
-        """One reply to each prompt."""
-        return self.converse(prompts, lambda done: [None] * len(done), max_new, greedy)
+    def ask(self, chats: List[Conversation], max_new: int, greedy: bool = False) -> None:
+        """One more reply in each conversation."""
+        self.converse(chats, lambda done: [None] * len(done), max_new, greedy)
 
 
 @dataclass
@@ -161,10 +175,12 @@ def parse_plan(text: str, max_lines: int) -> List[str]:
     return lines[:max_lines]
 
 
-def split_uses(line: str) -> Tuple[str, List[int]]:
-    """'Find X (uses report 2)' -> ('Find X', [1]): the subtask as everybody else sees it, and the lines it continues."""
-    used = sorted({int(n) - 1 for group in USES.findall(line) for n in re.findall(r"\d+", group)})
-    return " ".join(USES.sub(" ", line).split()), used
+def split_uses(line: str, t: int) -> Tuple[str, List[Ref]]:
+    """'Find X (uses report 1.2)' in the plan of round t -> ('Find X', [(0, 1)]): the subtask as everybody else sees it, and the
+    reports it continues. A number without a round means the round before."""
+    used = {(int(a) - 1, int(b) - 1) if b else (t - 1, int(a) - 1)
+            for group in USES.findall(line) for a, b in re.findall(r"(\d+)(?:\.(\d+))?", group)}
+    return " ".join(USES.sub(" ", line).split()), sorted(used)
 
 
 def parse_tag(text: str, tag: str) -> Optional[str]:
@@ -196,46 +212,58 @@ def clip_words(text: Optional[str], words: int) -> str:
 
 
 # ---- Planner -------------------------------------------------------------------------------------------------------
-def set_lines(rd: Round, lines: Sequence[str], uses: Optional[Sequence[Sequence[int]]] = None) -> None:
+def set_lines(rd: Round, lines: Sequence[str], uses: Optional[Sequence[Sequence[Ref]]] = None) -> None:
     rd.lines = list(lines)
     rd.uses = [tuple(u) for u in uses] if uses is not None else [()] * len(rd.lines)
     rd.blocks = [Block(subtask=line) for line in rd.lines]
 
 
-def plan_first(rollouts: List[Rollout], planner: Role, cfg, source: str = "web", greedy: bool = False) -> None:
-    """A reply without any numbered line falls back to one Worker on the whole question."""
-    prompts = [planner.chat(PR.planner_messages(r.question, cfg.max_lines, source, cfg.rounds)) for r in rollouts]
-    for r, chat in zip(rollouts, planner.ask(prompts, cfg.max_new_planner, greedy)):
-        rd = Round(chat)
-        lines = parse_plan(rd.text, cfg.max_lines)
-        if not lines:
-            lines, rd.meta["fallback"] = [PR.CONTROL_SUBTASK], True
-        set_lines(rd, lines)
-        r.rounds = [rd]
+def report_results(r: Rollout, planner: Role, cfg) -> None:
+    """Tell the Planner what came of the last round. The work ends here if its conversation would get too long."""
+    results = [(b.subtask, "not carried out" if b.pruned else b.status, b.report) for b in r.rounds[-1].blocks]
+    message = PR.results_message(len(r.rounds) - 1, cfg.rounds, results, extract_answer(r.answers[-1]), cfg.finding_words)
+    r.log.append({"role": "user", "content": message})
+    if planner.thinks:              # thoughts are not kept, as in the template of these models (evaluation only)
+        r.chat = planner.open(r.log)
+        return
+    before = len(r.chat.ids)
+    planner.tell(r.chat, message)
+    if len(r.chat.ids) + cfg.max_new_plan > cfg.max_plan_tokens:
+        del r.chat.ids[before:]
+        r.ended = "length"
 
 
-def plan_second(rollouts: List[Rollout], planner: Role, cfg, source: str = "web", greedy: bool = False) -> None:
-    """DONE ends the work; so does a reply without any numbered line (counted as malformed)."""
-    prompts = []
+def plan(rollouts: List[Rollout], t: int, planner: Role, cfg, source: str = "web", greedy: bool = False) -> None:
+    """The Planner writes the plan of round t (counted from 0) of every trajectory, or ends the work. A reply without any numbered
+    line counts as DONE; in the first round, where DONE is not possible, it falls back to one Worker on the whole question."""
     for r in rollouts:
-        first = r.rounds[0]
-        results = [(b.subtask, "not carried out" if b.pruned else b.status, b.report) for b in first.blocks]
-        prompts.append(planner.chat(PR.second_round_messages(r.question, strip_thinking(first.text), results,
-                                                             extract_answer(r.first_answer), cfg.max_lines, source)))
-    for r, chat in zip(rollouts, planner.ask(prompts, cfg.max_new_second_plan, greedy)):
-        rd = Round(chat)
-        shown = {k for k, b in enumerate(r.rounds[0].blocks) if b.visible}
+        if t == 0:
+            r.log = PR.planner_messages(r.question, cfg.max_lines, source, cfg.rounds)
+            r.chat = planner.open(r.log)
+        else:
+            report_results(r, planner, cfg)
+    rollouts = [r for r in rollouts if not r.ended]
+    planner.ask([r.chat for r in rollouts], cfg.max_new_plan, greedy)
+    for r in rollouts:
+        text = r.chat.replies[-1]
+        r.log.append({"role": "assistant", "content": strip_thinking(text)})
+        shown = {(u, k) for u, rd in enumerate(r.rounds) for k, b in enumerate(rd.blocks) if b.visible}
         lines, uses, invalid = [], [], 0
-        for raw in parse_plan(rd.text, cfg.max_lines):
-            subtask, used = split_uses(raw)
+        for raw in parse_plan(text, cfg.max_lines):
+            subtask, used = split_uses(raw, t)
             if subtask:
                 lines.append(subtask)
-                uses.append(tuple(k for k in used if k in shown))
-                invalid += sum(k not in shown for k in used)        # no such report, or one the Planner never saw
+                uses.append(tuple(ref for ref in used if ref in shown))
+                invalid += sum(ref not in shown for ref in used)        # no such report, or one the Planner never saw
+        rd = Round(text)
+        if not lines and t == 0:
+            lines, uses, rd.meta["fallback"] = [PR.CONTROL_SUBTASK], [()], True
+        if not lines:
+            r.ended, r.malformed = "done", strip_thinking(text) != "DONE"
+            continue
         set_lines(rd, lines, uses)
-        rd.done = not lines
-        rd.meta.update(invalid_uses=invalid, malformed=rd.done and strip_thinking(rd.text) != "DONE")
-        r.rounds = r.rounds[:1] + [rd]
+        rd.meta["invalid_uses"] = invalid
+        r.rounds.append(rd)
 
 
 def control_round(rd: Round) -> None:
@@ -251,14 +279,13 @@ def run_workers(jobs: Sequence[Tuple[str, Block]], worker: Role, tools, cfg, sou
     is also asked for its report when another call could make its conversation longer than cfg.max_seq_tokens, so every
     conversation can be trained on as a whole."""
     todo = [(q, b) for q, b in jobs if not b.pruned]
-    prompts = []
     for question, b in todo:
         b.steps, b.shown, b.shown_ids, b.report, b.status = [], [], [], "", E.EMPTY
         b.forced = "" if cfg.worker_tool_calls else "calls"
         start = PR.worker_start_messages(question, b.subtask, cfg.worker_tool_calls, source)
         if b.forced:
             start[-1]["content"] += PR.FORCE_REPORT
-        prompts.append(worker.chat(start))
+        b.chat = worker.open(start)
     step = cfg.max_new_report + cfg.max_shown_tokens + 32       # the most a step can add: the reply, what it is shown, the frame
 
     def act(done: List[Tuple[int, Conversation]]) -> List[Optional[str]]:
@@ -298,56 +325,64 @@ def run_workers(jobs: Sequence[Tuple[str, Block]], worker: Role, tools, cfg, sou
                     b.forced = "calls"
                 elif len(chat.ids) + 2 * step > cfg.max_seq_tokens:
                     b.forced = "length"
-                shown[i] = worker.clip(shown[i], cfg.max_shown_tokens) + (PR.FORCE_REPORT if b.forced else "")
+                shown[i] = worker.model.clip(shown[i], cfg.max_shown_tokens) + (PR.FORCE_REPORT if b.forced else "")
             out.append(shown.get(i))
         return out
 
-    for (_, b), chat in zip(todo, worker.converse(prompts, act, cfg.max_new_report, greedy)):
-        b.chat = chat
+    worker.converse([b.chat for _, b in todo], act, cfg.max_new_report, greedy)
 
 
 # ---- Aggregator ----------------------------------------------------------------------------------------------------
 def run_aggregator(rollouts: List[Rollout], aggregator: Role, cfg) -> None:
-    prompts = [aggregator.chat(PR.aggregator_messages(r.question, r.reports())) for r in rollouts]
-    for r, chat in zip(rollouts, aggregator.ask(prompts, cfg.max_new_answer, True)):
-        r.answer_text = str(chat.replies[0])
+    """The team's answer after the round that has just been carried out. A round without a new verified report changes nothing."""
+    asked = [r for r in rollouts if not r.answers or any(b.visible for b in r.rounds[-1].blocks)]
+    chats = [aggregator.open(PR.aggregator_messages(r.question, r.reports())) for r in asked]
+    aggregator.ask(chats, cfg.max_new_answer, True)
+    new = {id(r): str(chat.replies[0]) for r, chat in zip(asked, chats)}
+    for r in rollouts:
+        r.answers.append(new.get(id(r), r.answer_text))
 
 
 # ---- the whole protocol ----------------------------------------------------------------------------------------------
-def run_team(starts: List[Rollout], team: Team, tools, cfg, source: str = "web", greedy: bool = False, branches: int = 1,
-             on_plan: Optional[Callable[[List[Rollout], int], None]] = None) -> List[List[Rollout]]:
-    """Plan, execute and answer, in one or two rounds (cfg.rounds). Returns the continuations of every start: `branches`
-    trajectories that share the first round, or the start itself when there is only one round.
+def run_team(starts: List[Rollout], team: Team, tools, cfg, source: str = "web", greedy: bool = False,
+             rng: Optional[Random] = None, on_plan: Optional[Callable[[List[Rollout], int], None]] = None) -> List[List[Rollout]]:
+    """Plan, execute and answer, round by round, until the Planner is done. Returns the trajectories that came of every start:
+    one, or two if it was split.
 
+    rng: the coins of the splits (training). Before each decision from round 2 on, a trajectory that has not been split yet is
+    split with probability cfg.split_prob, and surely before the last decision there can be: its plan is then sampled twice, and
+    both halves go on independently. The coin is thrown before the decision, so what is compared does not depend on it.
     on_plan(rollouts, t) is called after the Planner has written round t and before any Worker runs (pruning and the
     no-decomposition control change the plans there)."""
-    def execute(rollouts: List[Rollout], t: int) -> None:
-        if on_plan:
-            on_plan(rollouts, t)
-        run_workers([(r.question, b) for r in rollouts for b in r.rounds[t].blocks], team.worker, tools, cfg, source, greedy)
-
-    plan_first(starts, team.planner, cfg, source, greedy)
-    execute(starts, 0)
-    run_aggregator(starts, team.aggregator, cfg)
-    for r in starts:
-        r.first_answer = r.answer_text
-    if cfg.rounds == 1:
-        return [[r] for r in starts]
-    families = [r.fork(branches) for r in starts]
-    rollouts = [r for family in families for r in family]
-    plan_second(rollouts, team.planner, cfg, source, greedy)
-    execute(rollouts, 1)
-    run_aggregator([r for r in rollouts if not r.rounds[1].done], team.aggregator, cfg)     # DONE keeps the first answer
+    families = [[r] for r in starts]
+    for t in range(cfg.rounds):
+        if t and rng is not None and cfg.split_prob > 0:
+            for family in families:
+                if len(family) == 1 and not family[0].ended and (t == cfg.rounds - 1 or rng.random() < cfg.split_prob):
+                    family[0].split = t
+                    family.append(family[0].fork())
+        live = [r for family in families for r in family if not r.ended]
+        if not live:
+            break
+        plan(live, t, team.planner, cfg, source, greedy)
+        live = [r for r in live if not r.ended]
+        if on_plan and live:
+            on_plan(live, t)
+        run_workers([(r.question, b) for r in live for b in r.rounds[t].blocks], team.worker, tools, cfg, source, greedy)
+        run_aggregator(live, team.aggregator, cfg)
+        if t == cfg.rounds - 1:
+            for r in live:
+                r.ended = "rounds"
     return families
 
 
 # ---- readings ------------------------------------------------------------------------------------------------------
-# `worker` is the model of the Workers; it also has
-#     encode(text) -> tokens
-#     template                the pieces of its chat template (sequences.Template)
-def plan_question(plans: Sequence[Sequence[str]], k: int, worker) -> List[int]:
-    """The message that asks the Worker of line k of plans[-1] what its report will contribute. It carries the plans."""
-    return worker.template.message(PR.read_message(plans, k)["content"])
+# `worker` is the model of the Workers.
+def plan_question(r: Rollout, t: int, k: int, worker) -> List[int]:
+    """The message that asks the Worker of line k of round t what its report will contribute. It carries the plan of the round and
+    the answer the team had before it."""
+    answer = extract_answer(r.answers[t - 1]) if t else None
+    return worker.template.message(PR.read_message(t, r.rounds[t].lines, k, answer))
 
 
 def before_reply(reply: Reply, worker) -> int:
@@ -355,9 +390,8 @@ def before_reply(reply: Reply, worker) -> int:
     return reply.start - len(worker.template.generation)
 
 
-def step_reads(block: Block, plans: Sequence[Sequence[str]], k: int, worker) -> List[Read]:
-    """The readings before each step, along the Worker's conversation."""
-    question = plan_question(plans, k, worker)
+def step_reads(block: Block, question: List[int], worker) -> List[Read]:
+    """The readings before each step, along the Worker's conversation. question: from plan_question."""
     return [Read(before_reply(s.completion, worker), question) for s in block.steps]
 
 
@@ -366,17 +400,17 @@ def alone_read(block: Block, worker) -> Read:
     return Read(before_reply(block.steps[0].completion, worker), worker.template.message(PR.READ_ALONE))
 
 
-def handoff_sample(block: Block, plans: Sequence[Sequence[str]], k: int, worker) -> Sample:
+def handoff_sample(block: Block, question: List[int], worker) -> Sample:
     """The reading after the hand-off sees the question, the subtask and the report as handed in. The search history is left
     out; what the report is worth depends on the report."""
     ids, final = block.chat.ids, block.steps[-1].completion
     short = ids[:block.steps[0].completion.start] + ids[final.start:final.end]
     short = short + worker.template.closing(short[-1])
-    return Sample("worker", short, reads=[Read(len(short), plan_question(plans, k, worker))])
+    return Sample("worker", short, reads=[Read(len(short), question)])
 
 
-def start_sample(question: str, plans: Sequence[Sequence[str]], k: int, worker, cfg, source: str = "web") -> Sample:
+def start_sample(r: Rollout, t: int, k: int, worker, cfg, source: str = "web") -> Sample:
     """The start reading of a Worker that has not run: the first of step_reads."""
-    ids = worker.encode(worker.chat(PR.worker_start_messages(question, plans[-1][k], cfg.worker_tool_calls, source)))
+    ids = worker.encode(worker.chat(PR.worker_start_messages(r.question, r.rounds[t].lines[k], cfg.worker_tool_calls, source)))
     ids = ids[:len(ids) - len(worker.template.generation)]
-    return Sample("worker", ids, reads=[Read(len(ids), plan_question(plans, k, worker))])
+    return Sample("worker", ids, reads=[Read(len(ids), plan_question(r, t, k, worker))])

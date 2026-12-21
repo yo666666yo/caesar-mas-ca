@@ -3,12 +3,12 @@
 #   qwen3           Planner $MODEL          Workers $MODEL
 #   wideseek        Planner $WIDESEEK       Workers $MODEL          the team our training starts from
 #   ours            Planner $OURS/planner   Workers $OURS/worker    the same team after our training
-# Every team works in at most two rounds and is answered by the same frozen Aggregator, $MODEL. Two more teams replace one
-# role at a time (role table):
+# Every team works in at most 20 rounds, until its Planner writes DONE, and is answered by the same frozen Aggregator, $MODEL.
+# Two more teams replace one role at a time (role table):
 #   ours_planner    Planner $OURS/planner   Workers $MODEL
 #   ours_worker     Planner $WIDESEEK       Workers $OURS/worker
 # Every Planner writes its plans directly, as in our training. One more team, for the appendix, lets WideSeek-R1-4b think:
-#   wideseek_think  as wideseek, thinking on, up to 1024 tokens for thinking and plan, in each round
+#   wideseek_think  as wideseek, thinking on, up to 1024 tokens for thinking and plan in each round
 #   MODEL=<Qwen3-4B-Instruct-2507> WIDESEEK=<WideSeek-R1-4b> OURS=<runs/rolemas_s1/final_model> \
 #   GAIA=<metadata.parquet> BC_CSV=<browse_comp_test_set.csv> BCP=<browsecomp-plus dir> CACHE=<shared cache dir> \
 #   bash scripts/run_eval.sh <gpu>
