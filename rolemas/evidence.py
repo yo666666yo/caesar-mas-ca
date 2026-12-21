@@ -3,9 +3,10 @@
 The check needs no reference answer and no judge model (it is string matching), so it runs in training and at
 inference alike. Statuses:
   verified     at least one quote, and every quote occurs in the shown text  -> the report reaches the Aggregator
-  fabricated   some quote does not occur in the shown text                    -> discarded; contribution = c_min
-  unsupported  no quote of at least MIN_QUOTE_CHARS characters                 -> discarded; contribution = 0
-  empty        nothing was handed in                                           -> discarded; contribution = 0
+  fabricated   some quote does not occur in the shown text                    -> discarded; credited with c_min
+  unsupported  no quote of at least MIN_QUOTE_CHARS characters                 -> discarded
+  empty        nothing was handed in                                           -> discarded
+A discarded report adds nothing to the team score, but the Planner is told, so the later rounds may still be better for it.
 """
 from __future__ import annotations
 

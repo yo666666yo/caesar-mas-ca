@@ -4,7 +4,7 @@
               shown, line by line, what came of its plan (the conclusion of each verified report) and the Aggregator's current
               answer, and replies DONE or with new subtasks, for at most cfg.rounds rounds. All of this is one conversation. A
               line that continues report r.k (round r, line k) ends with "(uses report r.k)"; the tag is removed before anybody
-              else sees the line and only matters for the credit of the Worker behind that report.
+              else sees the line. It is only logged, no credit depends on it.
   Worker      one per line, in parallel, sees the question and its own line only, in every round. Each step it calls a tool
               (<search> or <open>) or hands in its <report>, which must quote its evidence word for word.
   Aggregator  a frozen model that always decodes greedily, so it adds no luck of its own. After every round it reads the
@@ -380,11 +380,12 @@ def run_team(starts: List[Rollout], team: Team, tools, cfg, source: str = "web",
 
 # ---- readings ------------------------------------------------------------------------------------------------------
 # `worker` is the model of the Workers.
-def plan_question(r: Rollout, t: int, k: int, worker) -> List[int]:
+def plan_question(r: Rollout, t: int, k: int, worker, handed_in: bool = False) -> List[int]:
     """The message that asks the Worker of line k of round t what its report will contribute. It carries the plan of the round and
-    the answer the team had before it."""
+    the answer the team had before it; once the report has been handed in, also that it was discarded, if it was."""
     answer = extract_answer(r.answers[t - 1]) if t else None
-    return worker.template.message(PR.read_message(t, r.rounds[t].lines, k, answer))
+    status = r.rounds[t].blocks[k].status if handed_in else E.VERIFIED
+    return worker.template.message(PR.read_message(t, r.rounds[t].lines, k, answer, status))
 
 
 def before_reply(reply: Reply, worker) -> int:
@@ -412,7 +413,7 @@ def handoff_sample(block: Block, question: List[int], worker) -> Sample:
 
 
 def start_sample(r: Rollout, t: int, k: int, worker, cfg, source: str = "web") -> Sample:
-    """The start reading of a Worker that has not run: the first of step_reads."""
+    """The reading of alone_read for a Worker that has not run."""
     ids = worker.encode(worker.chat(PR.worker_start_messages(r.question, r.rounds[t].lines[k], cfg.worker_tool_calls, source)))
     ids = ids[:len(ids) - len(worker.template.generation)]
-    return Sample("worker", ids, reads=[Read(len(ids), plan_question(r, t, k, worker))])
+    return Sample("worker", ids, reads=[Read(len(ids), worker.template.message(PR.READ_ALONE))])

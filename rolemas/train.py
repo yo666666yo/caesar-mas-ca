@@ -1,4 +1,4 @@
-"""One training run of RoleMAS: updates of the Planner (LoRA) and of the Workers (all parameters); the Aggregator is frozen.
+"""One training run of RoleMAS: updates of the Planner and of the Workers, all parameters of both; the Aggregator is frozen.
 
     python -m rolemas.train --planner-model <SearchSwarm-30B-A3B> --worker-model <Qwen3-4B-Instruct-2507> \
         --out runs/rolemas_s1 --seed 1 --offload --take-turns \
@@ -19,17 +19,18 @@ one, --planner-device cuda:1 saves the moving.
 
 Per update: P questions; for each the team starts G times and works for up to cfg.rounds rounds, until the Planner writes DONE;
 on its way every trajectory may be split in two (sampling, rolemas/team.py). Then, with forward passes only
-(rolemas/credit.py): the team scores after every round, the leave-one-out contribution of the reports, their scores on their
+(rolemas/credit.py): the team scores after every round, what every report is worth to the team, the scores of the reports on their
 own, the readings, the step-level Worker credit, and the credit of every decision of the Planner. One clipped update on every
 reply of the Planner and every Worker step, plus the regression of the readings. After the first update the run prints how many
 rounds the team worked, how many steps the Workers took, how long the conversations are, and how long the rest will take.
 
-Output: <out>/final_model/worker, a model, and <out>/final_model/planner, the LoRA matrices and the place of the released model
-they belong to. The Aggregator is not saved: it is the released model.
+Output: <out>/final_model/planner and <out>/final_model/worker, two models. (With one or two GPUs the first one holds only the LoRA
+matrices and the place of the released model they belong to.) The Aggregator is not saved: it is the released model.
 
 Resume: the full state (both models, fp32 master weights, optimisers, beta history, drift check) is written every
-`save_every` updates to <out>/state and a restart of the same command continues from it. A non-finite loss or
-gradient skips the update of that model; three updates in a row with a failure stop the run (stopped.json).
+`save_every` updates to <out>/state and a restart of the same command continues from it. It refuses to do so when the run was begun
+with other settings or by an earlier version of this code with other settings: the readings would have learned something else.
+A non-finite loss or gradient skips the update of that model; three updates in a row with a failure stop the run (stopped.json).
 """
 from __future__ import annotations
 
@@ -37,6 +38,7 @@ import argparse
 import json
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 from random import Random
@@ -44,7 +46,7 @@ from random import Random
 from . import credit as CR
 from . import judge as J
 from . import team as T
-from .config import load_config
+from .config import MAY_CHANGE, load_config
 from .runtime import append_json, build_tools, derive_seed, load_rows, mean, question_ids
 
 
@@ -159,6 +161,17 @@ def main():
     if (out / "done.json").exists() or (out / "stopped.json").exists():
         print("run already finished:", out)
         return
+    state_dir = out / "state"
+    begun = (state_dir / "state.json").exists()
+
+    if crew:
+        cfg.lora_rank = 0                       # many GPUs: all parameters of the Planner, too
+    if begun:
+        before, now = json.loads((out / "config.json").read_text())["config"], cfg.to_dict()
+        other = sorted(k for k in before.keys() | now.keys() if k not in MAY_CHANGE and before.get(k) != now.get(k))
+        if other:
+            sys.exit("{} was begun with other settings or by an earlier version of the code ({}) and cannot be continued. Delete this "
+                     "directory or choose another --out (NAME for scripts/run_train.sh).".format(out, ", ".join(other)) if first else 1)
 
     train_rows = load_rows(args.train_kind, args.train_data, "train")
     dev_rows = []
@@ -181,7 +194,6 @@ def main():
                       **dict(dict(lr=cfg.lr, device=args.device, gen_tokens=cfg.gen_tokens), **how))
 
     if crew:                                    # many GPUs: all parameters of both models, each process keeps a part (shards.py)
-        cfg.lora_rank = 0
         models = {name: Member(load_policy(path, lr=lr, gen_tokens=tokens, holder=crew.rank in crew.holds[name]), crew, name)
                   for name, path, lr, tokens in (("planner", args.planner_model, cfg.lr, cfg.planner_gen_tokens),
                                                  ("worker", args.worker_model, cfg.lr, cfg.gen_tokens))}
@@ -199,9 +211,8 @@ def main():
     team = T.Team(T.Role(models["planner"]), T.Role(models["worker"]), T.Role(aggregator))
     state = CR.CreditState(cfg)
 
-    state_dir = out / "state"
     start, skipped_in_row = 0, 0
-    if (state_dir / "state.json").exists():
+    if begun:
         saved = json.loads((state_dir / "state.json").read_text())
         for name, model in models.items():
             model.load(str(state_dir / "models" / name))
@@ -221,6 +232,10 @@ def main():
             (out / name).unlink(missing_ok=True)
         (out / "config.json").write_text(json.dumps({"config": cfg.to_dict(), "args": vars(args)}, indent=1))
 
+    if first:
+        for name in ("state.old", "state.tmp"):
+            shutil.rmtree(out / name, ignore_errors=True)
+
     def save_state(u):
         tmp = out / "state.tmp"
         if first:
@@ -233,8 +248,11 @@ def main():
             return everybody_waits()
         (tmp / "state.json").write_text(json.dumps({"updates": u, "credit": state.state(),
                                                     "skipped_in_row": skipped_in_row}))
-        shutil.rmtree(state_dir, ignore_errors=True)
+        old = out / "state.old"                 # a killed run always finds a complete state: deleting the last one takes a while
+        if state_dir.exists():
+            state_dir.rename(old)
         tmp.rename(state_dir)
+        shutil.rmtree(old, ignore_errors=True)
         everybody_waits()
 
     def run_dev(u):

@@ -1,22 +1,33 @@
 """Worker credit: one number per step, computed from a single trajectory.
 
-A Worker that takes T steps (tool calls, then the report) has T + 1 readings
+1. What a report is worth. The later rounds are planned by a Planner that has seen the report, so what they achieve is partly the
+report's doing. The contribution C of a report of round t is therefore the return of the trajectory minus the value of stopping
+right after round t without this report (report_contribution):
+
+    C = gamma^(K-1) * S_K  -  gamma^(t-1) * S_t(without the report)  -  beta * sum_{u > t} gamma^(u-1) * D_u
+
+K is the number of rounds, S_t the frozen Aggregator's probability of the reference answer from the reports of rounds 1..t, D_u
+the luck of the Workers of round u and beta the same as in the Planner's credit (planner_ca.py). It takes one extra forward pass
+of the Aggregator and no generation. Another way to read it: the drop of the score when the report is left out at the end of its
+own round, plus what the later rounds have added. What is subtracted does not depend on what this Worker did, so the credit is an
+unbiased gradient of the expected return (tests/test_worker_ca.py enumerates every outcome of a small team). Leaving the report
+out of the finished trajectory instead is biased as soon as there is another round: an honest "nothing found", which makes the
+Planner look somewhere else, always gets 0 and a guess gets a little more. With a single round the two are the same.
+
+2. The steps. A Worker that takes T steps (tool calls, then the report) has T + 1 readings
 
     V[0], ..., V[T-1]   read before each step (V[0] is the start reading, before any search)
     V[T]                read after the report has been handed in
 
-Each reading predicts the report's contribution C to the team: the drop of the Aggregator's probability of the
-reference answer when the report is removed (one extra Aggregator forward pass, no generation). The credit of step
-t is the generalised advantage estimate over the reading changes,
+Each reading predicts C. The credit of step t is the generalised advantage estimate over the reading changes,
 
     delta[t] = gamma * V[t+1] - V[t]                                    t = 0 .. T-1
     A[t]     = sum_{l >= t} (gamma * lam)^(l-t) * delta[l]  +  (gamma * lam)^(T-t) * w * (C - V[T])
 
-After the hand-off the contribution can still move, because of the other Workers and of the Aggregator, but not
-because of anything this Worker did; hence the small weight w on the last term. A Worker that searched well is then
-not punished when a teammate fails. A fabricated quote is the Worker's own doing, so that case uses w = 1 with
-c_min in place of C (the report itself is discarded, so its actual contribution is 0). With lam = 1 and w = 1 the
-credit is the Monte Carlo form C - V[t].
+V[T] has seen the report and predicts what usually comes of such a report, the later rounds included. What C - V[T] adds to that
+is mostly the doing of the others; hence the small weight w on the last term. A Worker that searched well is then not punished
+when a teammate fails. A fabricated quote is the Worker's own doing, so that case uses w = 1 with c_min in place of C. With
+lam = 1 and w = 1 the credit is the Monte Carlo form C - V[t].
 
 The readings are trained on the same quantities (the SAPO recipe): V[T] is regressed on C, and V[t] on the
 lambda-return built from the later readings and C.
@@ -24,6 +35,18 @@ lambda-return built from the later readings and C.
 from __future__ import annotations
 
 from typing import List, Sequence, Tuple
+
+from .planner_ca import Path
+
+
+def report_contribution(path: Path, t: int, without: float, beta: float, gamma: float, baseline: str = "stop") -> float:
+    """C of a report of round t (counted from 0) in the trajectory `path`; gamma is the discount per round. baseline = "stop":
+    `without` is the team score after round t without the report. baseline = "final" (ablation): `without` is the final team score
+    without it, the usual leave-one-out."""
+    if baseline == "final":
+        return gamma ** (len(path.scores) - 1) * (path.scores[-1] - without)
+    stop = path.values(beta, gamma)
+    return stop[-1] - stop[t] + gamma ** t * (path.scores[t] - without)
 
 
 def step_advantages(readings: Sequence[float], contribution: float, lam: float = 0.95, gamma: float = 1.0,
@@ -51,10 +74,9 @@ def reading_targets(readings: Sequence[float], contribution: float, lam: float =
 
 def worker_credit(readings: Sequence[float], contribution: float, fabricated: bool, lam: float, gamma: float,
                   terminal_weight: float, c_min: float = -1.0) -> Tuple[List[float], List[float]]:
-    """(step advantages, reading targets). `contribution` is the report's actual contribution to the team score
-    (0 for a report that was discarded). A Worker whose report has a fabricated quote is credited as if its
-    contribution were c_min, at full weight; the readings are still regressed on the actual contribution, so the
-    penalty never leaks into the readings or into the Planner's score."""
+    """(step advantages, reading targets). `contribution`: from report_contribution. A Worker whose report has a
+    fabricated quote is credited as if its contribution were c_min, at full weight; the readings are still regressed
+    on the actual contribution, so the penalty never leaks into the readings or into the Planner's score."""
     targets = reading_targets(readings, contribution, lam, gamma)
     if fabricated:
         return step_advantages(readings, c_min, lam, gamma, terminal_weight=1.0), targets

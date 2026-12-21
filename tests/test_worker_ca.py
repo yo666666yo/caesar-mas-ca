@@ -1,9 +1,95 @@
 """Worker credit (plain Python, no model): python -m unittest tests.test_worker_ca -v"""
 from __future__ import annotations
 
+import math
+import random
 import unittest
 
+from rolemas import planner_ca as PC
 from rolemas import worker_ca as WC
+
+
+class ContributionTest(unittest.TestCase):
+    """The first-round Worker looks for the 2010 film with the Oscar for Best Visual Effects. Without any report the score is 0.01;
+    another round costs 3% of the score."""
+
+    def worth(self, scores, without=0.01, t=0, baseline="stop", beta=0.0, luck=None):
+        return WC.report_contribution(PC.Path(scores, luck or [0.0] * len(scores), len(scores)), t, without, beta, 0.97, baseline)
+
+    def test_what_a_report_leads_to_is_part_of_its_worth(self):
+        # it finds the film, and the second round then finds the city
+        self.assertAlmostEqual(self.worth([0.10, 0.80]), 0.97 * 0.80 - 0.01)
+        self.assertAlmostEqual(self.worth([0.10, 0.80], without=0.75, baseline="final"), 0.97 * 0.05)
+        # it says that it found nothing; the Planner looks somewhere else, with success in one case out of two
+        honest = (self.worth([0.01, 0.80]) + self.worth([0.01, 0.01])) / 2
+        self.assertAlmostEqual(honest, 0.97 * 0.405 - 0.01)
+        self.assertEqual(self.worth([0.01, 0.80], without=0.80, baseline="final"), 0.0)
+        # it guesses, right in one case out of ten, and the Planner stops: worse than saying so, but not for the usual leave-one-out
+        for baseline, better in (("stop", False), ("final", True)):
+            guess = 0.1 * self.worth([0.80], baseline=baseline) + 0.9 * self.worth([0.0], baseline=baseline)
+            self.assertAlmostEqual(guess, 0.07)
+            self.assertEqual(guess > (honest if baseline == "stop" else 0.0), better)
+
+    def test_the_luck_of_later_workers_is_removed(self):
+        path = dict(scores=[0.10, 0.30, 0.80], luck=[0.5, 0.2, -0.1], beta=0.6)
+        self.assertAlmostEqual(self.worth(**path), 0.97 ** 2 * 0.80 - 0.01 - 0.6 * (0.97 * 0.2 - 0.97 ** 2 * 0.1))
+        self.assertAlmostEqual(self.worth(t=2, without=0.30, **path), 0.97 ** 2 * (0.80 - 0.30))            # nobody came after it
+
+    def test_with_one_round_it_is_leave_one_out(self):
+        self.assertAlmostEqual(self.worth([0.7], 0.4, beta=0.6, luck=[0.3]), self.worth([0.7], 0.4, baseline="final"))
+
+    def test_the_credit_is_an_unbiased_gradient_of_the_expected_return(self):
+        # Every outcome of a small team is enumerated: at most three rounds; in each one the Planner sends out one or two Workers,
+        # or stops from the second round on, depending on all reports so far. A Worker with subtask x writes one of two reports,
+        # with probabilities of its own. Scores are arbitrary numbers per set of reports; luck has mean 0 for every subtask.
+        T, gamma, beta, subtasks = 3, 0.8, 0.6, range(3)
+        rng, table = random.Random(4), {}
+
+        def pick(key, lo=0.0, hi=1.0):
+            return table.setdefault(key, rng.uniform(lo, hi))
+
+        def right(x, bump=None):                            # the probability of report 1
+            return 1 / (1 + math.exp(-pick(("logit", x), -1, 1) - (bump[1] if bump and bump[0] == x else 0.0)))
+
+        def ends(h, p, bump=None):                          # h: per round the (subtask, report) of its Workers
+            stop = pick(("stop", h), 0.2, 0.6) if h else 0.0
+            if len(h) == T:
+                yield h, p
+                return
+            if stop:
+                yield h, p * stop
+            two = pick(("two", h), 0.3, 0.7)
+            for n, q in ((1, 1 - two), (2, two)):
+                xs = [int(pick(("subtask", h, n, i), 0, 3)) for i in range(n)]
+                for code in range(2 ** n):
+                    reports = [(x, code >> i & 1) for i, x in enumerate(xs)]
+                    prob = math.prod(right(x, bump) if o else 1 - right(x, bump) for x, o in reports)
+                    yield from ends(h + (tuple(reports),), p * (1 - stop) * q * prob, bump)
+
+        def score(h, without=None):
+            return pick(("score", tuple((t, k, w) for t, rd in enumerate(h) for k, w in enumerate(rd) if (t, k) != without)))
+
+        def objective(bump=None):
+            return sum(p * gamma ** (len(h) - 1) * score(h) for h, p in ends((), 1.0, bump))
+
+        exact = {x: (objective((x, 1e-5)) - objective((x, -1e-5))) / 2e-5 for x in subtasks}
+        self.assertGreater(max(map(abs, exact.values())), 0.005)
+        for baseline in ("stop", "final"):
+            mean, total = dict.fromkeys(subtasks, 0.0), 0.0
+            for h, p in ends((), 1.0):
+                total += p
+                luck = [sum((1 + x) * (o - right(x)) for x, o in rd) for rd in h]
+                path = PC.Path([score(h[:t + 1]) for t in range(len(h))], luck, len(h))
+                for t, rd in enumerate(h):
+                    for k, (x, o) in enumerate(rd):
+                        c = WC.report_contribution(path, t, score(h[:t + 1] if baseline == "stop" else h, (t, k)), beta, gamma, baseline)
+                        mean[x] += p * c * (o - right(x))   # d log probability / d logit
+            self.assertAlmostEqual(total, 1.0)
+            if baseline == "stop":
+                for x in subtasks:
+                    self.assertAlmostEqual(mean[x], exact[x], places=8, msg=x)
+            else:                                           # the usual leave-one-out even points the wrong way for some subtasks
+                self.assertTrue(any(mean[x] * exact[x] < 0 for x in subtasks))
 
 
 class StepAdvantageTest(unittest.TestCase):
@@ -55,7 +141,7 @@ class StepAdvantageTest(unittest.TestCase):
         self.assertAlmostEqual(tg0[3], C)           # the hand-off reading always on the contribution
 
     def test_fabricated_report_gets_the_minimum_at_full_weight(self):
-        # the report is discarded, so its actual contribution is 0; the Worker is credited as if it were c_min
+        # whatever the team makes of it afterwards (0 here), the Worker is credited as if the contribution were c_min
         V = [0.2, 0.3, 0.3]
         adv, targets = WC.worker_credit(V, contribution=0.0, fabricated=True, lam=1.0, gamma=1.0,
                                         terminal_weight=0.2, c_min=-1.0)

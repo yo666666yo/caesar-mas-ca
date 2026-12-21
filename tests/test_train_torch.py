@@ -243,6 +243,12 @@ class TrainTest(unittest.TestCase):
         with patch.object(credit, "assign_credit", dies), self.assertRaises(KeyboardInterrupt):
             self.train("cut", *two)
         self.assertFalse((self.d / "cut" / "done.json").exists())
+        began = self.d / "cut" / "config.json"                  # a state of the code before the present Worker credit is not continued
+        kept = began.read_text()
+        began.write_text(kept.replace('"worker_baseline": "stop"', '"remove_dependents": true'))
+        with self.assertRaisesRegex(SystemExit, r"\(remove_dependents, worker_baseline\) and cannot be continued"):
+            self.train("cut", *two)
+        began.write_text(kept)
         self.assertIn("resumed at update 2", self.train("cut", *two))
         self.assertTrue(self.same(planner, self.weights("cut", "final_model", "planner")))
         self.assertTrue(self.same(worker, self.weights("cut", "final_model", "worker")))
@@ -288,6 +294,7 @@ class TrainTest(unittest.TestCase):
 
     def test_an_evaluation_goes_on_after_the_last_finished_batch(self):
         from rolemas import evaluate
+        from rolemas.config import Config
         from rolemas.tools import ServiceError
 
         def evaluation(out, *more):
@@ -309,6 +316,11 @@ class TrainTest(unittest.TestCase):
             self.assertEqual([p.name for p in (self.d / "in_parts" / "parts").glob("*.pkl")], ["greedy_00000.pkl"])
             with self.assertRaises(SystemExit):                 # a batch of another experiment is not mixed in
                 evaluation("in_parts", "--set", "rounds=2")
+            f = self.d / "in_parts" / "parts" / "settings.json" # as an earlier version of the code wrote it, with all settings
+            before = json.loads(f.read_text())
+            before["config"] = dict(Config().to_dict(), gen_tokens=0, remove_dependents=True)
+            del before["config"]["worker_baseline"]
+            f.write_text(json.dumps(before, sort_keys=True, indent=1))
             calls.clear()
             calls.append(1)
             calls.append(1)

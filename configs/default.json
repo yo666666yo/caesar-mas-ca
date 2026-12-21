@@ -36,7 +36,7 @@
   "readout_minus": "<|box_end|>",
   "readout_scale": 1.0,
   "worker_credit": "step",
-  "remove_dependents": true,
+  "worker_baseline": "stop",
   "gae_lambda": 0.95,
   "gamma": 1.0,
   "terminal_weight": 0.2,

@@ -56,8 +56,9 @@ class Config:
     readout_minus: str = "<|box_end|>"
     readout_scale: float = 1.0     # reading = scale * (logit[plus] - logit[minus])
     # ---- Worker credit ---------------------------------------------------------------------------------------
-    worker_credit: str = "step"    # step | report (one leave-one-out number per report) | shared (team score)
-    remove_dependents: bool = True  # leaving out a first-round report also leaves out the second-round ones that use it
+    worker_credit: str = "step"    # step | report (one number per report) | shared (team score)
+    worker_baseline: str = "stop"  # what a report is compared with: stop (the team stops after this round, without it) | final
+                                   # (it is left out of the finished trajectory: the usual leave-one-out, biased over several rounds)
     gae_lambda: float = 0.95
     gamma: float = 1.0
     terminal_weight: float = 0.2   # w: weight of (actual contribution - reading after hand-off)
@@ -76,7 +77,7 @@ class Config:
     drift_min_count: int = 48      # ... and it holds at least this many subtasks in the window
     beta_shrink: float = 0.5       # beta is multiplied by this while a bucket drifts
     # ---- inference -------------------------------------------------------------------------------------------
-    prune_threshold: Optional[float] = None  # drop a subtask before execution when its start reading is below this
+    prune_threshold: Optional[float] = None  # drop a subtask before execution when E_k, its expected score alone, is below this
     # ---- bookkeeping -----------------------------------------------------------------------------------------
     seed: int = 1
     save_every: int = 10
@@ -102,6 +103,7 @@ class Config:
 
     def validate(self) -> None:
         assert self.worker_credit in ("step", "report", "shared"), self.worker_credit
+        assert self.worker_baseline in ("stop", "final"), self.worker_baseline
         assert self.planner_credit in ("state", "shared"), self.planner_credit
         assert self.first_round_score in ("final", "stop"), self.first_round_score
         assert self.max_lines >= 1 and self.plans_per_question >= 2 and self.rounds >= 1 and self.train_workers >= 1
@@ -109,6 +111,14 @@ class Config:
         assert 0.0 <= self.gae_lambda <= 1.0 and 0.0 <= self.terminal_weight <= 1.0
         assert self.ppo_epochs >= 1 and self.n_buckets >= 1
         assert self.max_seq_tokens >= 4 * (self.max_new_report + self.max_shown_tokens), "too short for a few steps"
+
+
+# How a team answers a question depends on these settings only; the others are about training, credit or memory.
+ANSWERING = ("rounds", "max_lines", "worker_tool_calls", "max_seq_tokens", "search_topk", "passage_words", "open_words", "max_shown_tokens",
+             "max_plan_tokens", "finding_words", "max_new_plan", "max_new_report", "max_new_answer", "temperature", "top_k",
+             "readout_plus", "readout_minus", "readout_scale", "prune_threshold")
+# A training run may be continued with other values of these.
+MAY_CHANGE = ("updates", "train_tokens", "gen_tokens", "planner_gen_tokens", "save_every", "dev_every", "dev_questions")
 
 
 def parse_value(text: str) -> Any:

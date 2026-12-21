@@ -1,0 +1,4 @@
+{
+  "_comment": "A report is worth what the final score loses when it is left out of the finished trajectory (the usual leave-one-out).",
+  "worker_baseline": "final"
+}

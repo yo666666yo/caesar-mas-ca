@@ -11,9 +11,9 @@
 **现状**
 
 - 没有跑过任何实验，仓库里没有任何结果数字。
-- 单测共 117 个，含依赖 torch 的 28 个，全部通过。其中 2 个用多个进程模拟多张卡：3 个进程一起算出的更新、分数和读数与单进程一致，断点续跑和换进程数续跑也一致。
+- 单测共 121 个，含依赖 torch 的 28 个，全部通过。其中 2 个用多个进程模拟多张卡：3 个进程一起算出的更新、分数和读数与单进程一致，断点续跑和换进程数续跑也一致。
 - 完整流程（训练、断点续跑、评测、冒烟脚本）只在 CPU 上用随机初始化的小模型跑通过（Planner 用的是同样结构的 MoE 小模型）。**没有在 GPU 上、也没有用真正的权重跑过**，显存和耗时都没有实测，DeepSeek 的搜索、打开网页和判分已经用真的 key 单独试过，都正常。出错请把报错发回来，不要自己改代码绕过去。
-- **之前拉过代码的请先 `git pull`**。2026-12-21 起 Planner 从 WideSeek-R1-4b 换成 SearchSwarm-30B-A3B，团队放开到最多 20 轮，Worker 放开到最多 20 步，两种 credit 的算法也跟着改过。用更早的 commit 训练出来的结果和现在的论文对不上，也不能从它的存档续跑。以前下载的 Qwen3-4B、数据和 BM25 索引都还能用，只要再下载 SearchSwarm（见第 2 步）。
+- **之前拉过代码的请先 `git pull`**。2026-12-21 起 Planner 从 WideSeek-R1-4b 换成 SearchSwarm-30B-A3B，团队放开到最多 20 轮，Worker 放开到最多 20 步，两种 credit 的算法也跟着改过。用更早的 commit 训练出来的结果和现在的论文对不上，也不能从它的存档续跑。以前下载的 Qwen3-4B、数据和 BM25 索引都还能用，只要再下载 SearchSwarm（见第 2 步）。**最近一次改的是 Worker credit**（配置里多了 `worker_baseline`）：之前训练出来的要重训，脚本会拒绝从旧存档续跑。两个 baseline 不受影响，跑到一半的评测 `git pull` 之后重跑同一条命令会接着跑。
 
 ## 一、跑主实验
 
@@ -101,25 +101,25 @@ nohup bash scripts/run_main.sh > main.log 2>&1 &           # 默认用这台机�
 | 扣掉 Worker 的运气：每一轮减去 β·0.97^(这一轮的序号 − 1)·Σ(单读分 − 预期单读分)。单读分（论文的 S_k）= Aggregator 只读这一份报告时给参考答案的概率，直接算；预期单读分（Ŝ_k）= Worker 模型在动手前的读数，要学 | `credit.py: alone_key` 和第 4 步，`team.py: alone_read`，`planner_ca.py: Path.values` |
 | β 用历史批次回归估计，各轮共用一个 | `planner_ca.py: BetaEstimator`（题内居中后的最小二乘，只用过去的批） |
 | 按子任务类型检查「单读分 − 预期」的均值，偏了就重新校准预期并调小 β | `planner_ca.py: BucketCalibrator`（类型 = 第 1 轮或之后各轮 × 预期单读分的分位数桶） |
-| 留一贡献：在最终的报告集合里拿掉这份报告，答对概率掉多少；直接或间接注明接着它做的报告一起拿掉 | `credit.py: left_out` 和第 1 步 |
-| 读数 = 两个保留 token 的 logit 之差，和 Worker 共用参数，不设 critic。Worker 的逐步 credit 用每步之前和交卷后的读数，它们预测的是留一贡献 | `policy.py: read, _readout` |
+| 一份报告的贡献 = 这条轨迹的回报 − 「没有这份报告、这一轮结束就停」的成绩 − 后面各轮 Worker 的运气。换个说法：它在自己那一轮结束时的留一贡献，加上后面几轮又多拿的分 | `worker_ca.py: report_contribution`，`credit.py` 第 1、3 步 |
+| 读数 = 两个保留 token 的 logit 之差，和 Worker 共用参数，不设 critic。Worker 的逐步 credit 用每步之前和交卷后的读数，它们预测的是上面的贡献 | `policy.py: read, _readout` |
 | 读数看得到计划；Worker 行动只看原题和自己的子任务 | `prompts.py: read_message`，`team.py: step_reads` |
 | 一个 Worker 的整条轨迹只前向一次：所有步的训练和所有读数都在这一次里 | `sequences.py: Sample`，`policy.py: _pack, read, update` |
 | 生成时保留 KV cache，每一步只读新内容 | `decoding.py` |
 | 必须附原文，编造原文记最低分 | `evidence.py`，`worker_ca.py: worker_credit` |
 | 每步 credit 用 GAE，裁剪目标，一步内 token 共用 credit；「实际贡献 − 交卷后读数」按小权重计入 | `worker_ca.py: step_advantages`，`policy.py: update` |
-| 起点读数低的子任务在推理时剪掉 | `evaluate.py: prune`，`--prune-threshold` |
+| 预期单读分低的子任务在推理时剪掉 | `evaluate.py: prune`，`--prune-threshold` |
 
 实现细节：
 
 1. **Planner 的 20 轮是一段对话。** 每一轮之后告诉它：每一行的子任务和状态，通过核查的报告给 `Finding` 和 `Candidate answer` 两项（不给引文），再加 Aggregator 当前的答案；看不到 Worker 的搜索过程。对话按 token 保存，训练时一条轨迹只前向一次。回复里没有任何编号行就按 DONE 处理，不是恰好 `DONE` 的记为 malformed。第 1 轮不能 DONE，没有编号行时退回一个 Worker 搜原题。对话快到 24,576 token 时工作就此结束。
-2. **后面各轮的 Worker 也只看原题和自己那一行**，需要的已知事实由 Planner 写进子任务。接着第 r 轮第 k 行的报告做的行，行末写 `(uses report r.k)`。这个标记在发给 Worker、Aggregator 和读数之前都会去掉，只用来算那份报告的贡献，不影响 Planner 自己的 credit。标记指向没给 Planner 看过的报告时忽略，并记在 `invalid_uses`。
+2. **后面各轮的 Worker 也只看原题和自己那一行**，需要的已知事实由 Planner 写进子任务。接着第 r 轮第 k 行的报告做的行，行末写 `(uses report r.k)`。这个标记在发给 Worker、Aggregator 和读数之前都会去掉，只记日志，不影响任何 credit。标记指向没给 Planner 看过的报告时忽略，并记在 `invalid_uses`。
 3. **DONE 是一份普通的计划。** 除了分叉的那一轮，它的 credit 恰好是 0；继续派的那一轮按「比停下多拿了多少」记分。打折按比例，成绩再低也不会因此不派：成绩 0.40 时下一轮要涨到 0.413 以上才值得，0.02 时涨到 0.021 就值得。
 4. **硬币在下笔之前抛，运气按它自己那一轮打折。** 这两点保证 credit 是期望回报的无偏梯度，`tests/test_planner_ca.py` 在一个最多三轮的小问题上穷举所有结果核对过。跑完以后再从走过的轮次里抽一个来分叉，或者把所有运气都按最后一轮打折，都会带来偏差。分叉后的两条各算一半权重，共用的部分只算一次。
 5. **credit 只用整批的一个标准差缩放**，不按题、不按轮、不按组除。
 6. **读数的问话不进入 Worker 的上下文。** 每一步之前，在 Worker 当前的对话后面接一段「计划 + 你在第 k 行」，读完就丢，动作仍然从不带这段话的上下文生成。实现上，这些问话都接在整条对话的后面，用注意力掩码让每一段只看得到它该看的那部分对话，互相看不到，位置编号也从分叉处接着数，所以结果和一段一段单独算完全一样（`tests/test_policy_torch.py` 逐个核对过读数和梯度），但 20 步只要一次前向。交卷后的读数用另一段短对话：题目、子任务、交上来的报告，不带搜索历史。
-7. **扣运气的那一项和 Worker 的读数是两套。** 单读分由冻结的 Aggregator 直接算：只给它这一份报告，不写是第几轮的，算它给参考答案的概率；被丢弃的报告取没有任何报告时的成绩，不是 0。预期单读分是 Worker 模型动手前另读的一次（`prompts.py: READ_ALONE`），只看原题和子任务，回归目标就是单读分；不能拿逐步 credit 的起点读数代替，那个预测的是留一贡献。**`subtract_luck` 是手动开关**：`false` 时 β = 0，运气留在成绩里，两个分照样算、照样记，读数也照样训练，之后随时可以打开。要不要开，先看日志里的 `expected_vs_alone`（预期和实际单读分的相关）和 `calibration`：β 是拿单读分回归出来的，预期学得不好时 β 不会自己变小，这时 Planner 派得好的一部分功劳会被当成运气扣掉。
-8. **证据核查三种结果。** 报告里 `Evidence: "..."` 的引文都能在这个 Worker 看到过的检索结果里逐字找到，才交给 Aggregator 和 Planner。有引文对不上（编造）：报告丢弃，这个 Worker 的 credit 按贡献 −1、权重 1 计算。没有任何引文：报告丢弃，贡献记 0。被丢弃的报告交卷后读数直接取 0。读数的回归目标始终是实际贡献，所以 −1 的罚分不会进入读数，也不会进入 Planner 的校正成绩。
+7. **扣运气的那一项和 Worker 的读数是两套。** 单读分由冻结的 Aggregator 直接算：只给它这一份报告，不写是第几轮的，算它给参考答案的概率；被丢弃的报告取没有任何报告时的成绩，不是 0。预期单读分是 Worker 模型动手前另读的一次（`prompts.py: READ_ALONE`），只看原题和子任务，回归目标就是单读分；不能拿逐步 credit 的起点读数代替，那个预测的是报告的贡献，后面几轮多拿的分也在里面。**`subtract_luck` 是手动开关**：`false` 时 β = 0，运气留在 Planner 和 Worker 两边的 credit 里，两个分照样算、照样记，读数也照样训练，之后随时可以打开。要不要开，先看日志里的 `expected_vs_alone`（预期和实际单读分的相关）和 `calibration`：β 是拿单读分回归出来的，预期学得不好时 β 不会自己变小，这时 Planner 派得好的一部分功劳会被当成运气扣掉。
+8. **证据核查三种结果。** 报告里 `Evidence: "..."` 的引文都能在这个 Worker 看到过的检索结果里逐字找到，才交给 Aggregator 和 Planner。有引文对不上（编造）：报告丢弃，这个 Worker 的 credit 按贡献 −1、权重 1 计算。没有任何引文：报告丢弃。被丢弃的报告不给 Aggregator 看，但 Planner 知道这条路没走通，会换一条再派，所以它的贡献照样按上面的公式算，不是 0；交卷后的读数也会被告知报告被丢弃了。这样，如实写 nothing found 的 Worker 能拿到后面补救回来的分，猜一个答案让 Planner 提前停下的拿不到。读数的回归目标始终是实际贡献，所以 −1 的罚分不会进入读数，也不会进入 Planner 的校正成绩。
 9. **Aggregator 总是 greedy**，训练时也是，不给成绩带来额外的随机性。它的权重不更新，也不存进 `final_model`。
 10. **采样和更新用同一个分布、同一串 token**：去掉两个保留 token，除以温度，再做 top-k 截断（`policy.py: _sampling_logits`、`_top_k_mask`）。对话从头到尾按 token 保存，模型写的是什么、看到的是什么，训练时就是什么，不会解码后重新编码；只有模型真的采样到结束符时才训练它，到长度上限被截断的回复不补。第二步优化沿用采样时的 top-k 集合。
 11. **前 8 次更新是热身**：β = 0；Worker 的 λ 和 w 从 1 线性降到设定值（读数还没训练时用 C − V[t]，对任意读数都无偏）。
@@ -135,16 +135,15 @@ nohup bash scripts/run_main.sh > main.log 2>&1 &           # 默认用这台机�
 ### 单测和冒烟测试（可选，主实验不需要）
 
 ```bash
-python -m unittest discover -s tests -t .          # 117 个单测，约半分钟，不下载东西
+python -m unittest discover -s tests -t .          # 121 个单测，约一分钟，不下载东西
 bash scripts/smoke.sh 0
 ```
 
-`smoke.sh` 全程离线、不需要 key，A100 上预计一小时以内：2 次更新（每次 2 题 × 2 条根轨迹，最多 4 轮，中间存一次状态），然后在 4 道 BrowseComp-Plus 测试题上各做一次按计划执行、不拆解对照和按起点读数剪枝的评测。最后打印 `smoke test passed`。
+`smoke.sh` 全程离线、不需要 key，A100 上预计一小时以内：2 次更新（每次 2 题 × 2 条根轨迹，最多 4 轮，中间存一次状态），然后在 4 道 BrowseComp-Plus 测试题上各做一次按计划执行、不拆解对照和按预期单读分剪枝的评测。最后打印 `smoke test passed`。
 
-**请留意两个数**，脚本在它们不正常时会打印 NOTE，请把数字和 `samples.jsonl` 里的几条回复发回来：
+**请留意一个数**，脚本在它不正常时会打印 NOTE，请把数字和 `samples.jsonl` 里的几条回复发回来：
 
 - `malformed`：以既不是 DONE 也没有编号行的回复结束的轨迹比例，高于 0.3 说明 Planner 没看懂格式。
-- `uses`：第 2 轮以后各行里写了 `(uses report r.k)` 的比例，低于 0.2 时给后面铺路的报告会被低估。
 
 ### 训练
 
@@ -165,11 +164,11 @@ Aggregator 默认用 `--worker-model` 那份权重另外加载一份，要换就
 - **Planner 和 Worker 都训练全部参数**，lr 1e-6。fp32 主权重和 AdamW 状态按层切开，每个进程保管一份，放在内存里；更新时一层一层地拼到显卡上算。
 - **存档**可以换卡数续跑，例如 16 张卡存的档用 8 张卡接着跑。
 - **按参数量估算的资源（没有实测）**：显存，放 Planner 的卡 61 GB 权重加约 10 GB 的 KV cache，放 Worker 的卡 16 GB 权重加最多约 30 GB 的 KV cache；更新 Planner 时每张卡约 180 GB 除以卡数，再加 16 GB 和约 20 GB 的激活。内存，两个模型的主权重和优化器合计约 420 GB，每个进程另加几 GB 的 BM25 索引。
-- 断了重跑同一条命令：每 10 次更新存一次完整状态（两个模型、优化器、β 的历史、分桶校准），从存档续跑。某个模型出现非有限的损失或梯度时只跳过它这一次更新；连续三次更新都有这种情况就停止并写 `stopped.json`。
+- 断了重跑同一条命令：每 10 次更新存一次完整状态（两个模型、优化器、β 的历史、分桶校准），从存档续跑；配置或算法和存档时不一样就拒绝续跑，并说出是哪几项。某个模型出现非有限的损失或梯度时只跳过它这一次更新；连续三次更新都有这种情况就停止并写 `stopped.json`。
 - 训练用 BrowseComp-Plus 的 747 道训练题和本地 BM25。83 道测试题每 30 次更新用规则判分看一次（`dev.jsonl`），只是监控，不用来挑 checkpoint。
 - 消融：`NAME=two_rounds EXTRA="--config configs/ablations/two_rounds.json" bash scripts/run_train.sh all "1 2 3"`，配置见第五节。
 
-每条曲线的输出在 `runs/<name>_s<seed>/`：`config.json`、`log.jsonl`（每次更新的最终成绩和第一轮成绩、轮数和结束原因、β、分桶校准、报告的核查结果、读数和实际贡献的相关、预期和实际单读分的相关、Worker 的步数和对话长度、token 和耗时）、`dev.jsonl`、`samples.jsonl`（每 5 次更新存一条根轨迹，分叉过的存两条，含每一步的读数和 credit）、`final_model/planner`（只有 LoRA 的小矩阵，约 0.5 GB，用的时候配上原版 SearchSwarm）和 `final_model/worker`（完整模型）。
+每条曲线的输出在 `runs/<name>_s<seed>/`：`config.json`、`log.jsonl`（每次更新的最终成绩和第一轮成绩、轮数和结束原因、β、分桶校准、报告的核查结果、写 nothing found 的报告占多少、候选答案写错的占多少、写错之后 Planner 马上停下的占多少、读数和实际贡献的相关、预期和实际单读分的相关、Worker 的步数和对话长度、token 和耗时）、`dev.jsonl`、`samples.jsonl`（每 5 次更新存一条根轨迹，分叉过的存两条，含每一步的读数和 credit）、`final_model/planner` 和 `final_model/worker`（两个完整模型，约 61 GB 和 8 GB；不到 6 张卡时 Planner 只存 LoRA 的小矩阵，约 0.5 GB，用的时候配上原版 SearchSwarm）。
 
 ### 评测（主实验三组）
 
@@ -202,7 +201,7 @@ bash scripts/run_eval.sh          # 全部显卡；3 个系统 × 2 个基准 ×
 - **BrowseComp**：原版 1,266 题里随机取 300 题，种子 2027。BrowseComp-Plus 的 830 题全部来自 BrowseComp，所以先去掉 747 道训练题，再从剩下的 519 题里抽，去掉了多少题记在 JSON 的 `excluded_as_training_overlap` 里。抽取用 `sha256("<seed>:<行号>")` 排序，不依赖 Python 版本。JSON 里只有种子和官方 CSV 的行号，没有解密后的题目。判分用 BrowseComp 官方的 grader 模板，模型是 DeepSeek（默认 `deepseek-v4-pro`，`--judge-model` 可改）。
 - **SearchSwarm 不开思考**：三组 Planner 用同一段 prompt，都直接写计划，每轮生成上限都是 256 token，和训练时一致。
 - **不拆解对照**（`--mode control`）：每一轮 Planner 照常写计划，只取它的行数 n，然后派 n 个 Worker 各自直接搜原题，步数上限相同；写 DONE 就不派。它只用于评估时的附加分析（论文附录），训练时不用。
-- **推理时剪枝**：`--planner-model $OURS/planner --worker-model $OURS/worker --aggregator-model $MODEL --prune-threshold <阈值>`，起点读数低于阈值的子任务不执行（每份计划至少留读数最高的一行）。读数是训练出来的，所以 Worker 模型要用我们的 checkpoint。`result.json` 的 `greedy_cost` 里有每题实际执行的 Worker 数、工具调用数、每个 Worker 的步数和对话长度、各角色的生成 token 数。
+- **推理时剪枝**：`--planner-model $OURS/planner --worker-model $OURS/worker --aggregator-model $MODEL --prune-threshold <阈值>`，预期单读分低于阈值的子任务不执行（每份计划至少留最高的一行）。读数是训练出来的，所以 Worker 模型要用我们的 checkpoint。`result.json` 的 `greedy_cost` 里有每题实际执行的 Worker 数、工具调用数、每个 Worker 的步数和对话长度、各角色的生成 token 数。
 - 搜索结果按请求内容缓存在 `$CACHE`，所有系统共用一个目录，同一个 query 看到的网页就是同一份，重跑不会再发请求。
 - 解码是 greedy；`--samples 4` 另加 4 次采样（avg@4、pass@4）。
 
@@ -231,11 +230,12 @@ bash scripts/run_eval.sh          # 全部显卡；3 个系统 × 2 个基准 ×
 | 采样温度、top-k（训练 rollout） | `temperature`、`top_k` | 1.0、20 |
 | GAE λ，折扣 γ | `gae_lambda`、`gamma` | 0.95、1.0 |
 | 「实际贡献 − 交卷后读数」的权重 w | `terminal_weight` | 0.2 |
+| 报告的贡献和什么比 | `worker_baseline` | `stop`：没有这份报告，这一轮结束就停 |
 | 编造原文记的贡献 | `c_min` | −1 |
 | 裁剪 ε，每批的优化步数 | `clip_eps`、`ppo_epochs` | 0.2、2 |
 | 读数回归的损失权重 | `value_coef` | 0.5 |
 | 读数用的两个保留 token | `readout_plus`、`readout_minus` | `<\|box_start\|>`、`<\|box_end\|>` |
-| 要不要从 Planner 的成绩里扣 Worker 的运气 | `subtract_luck` | 扣（`false` 即 β = 0） |
+| 要不要从成绩里扣 Worker 的运气（Planner 扣这一轮及以后的，Worker 扣后面各轮的） | `subtract_luck` | 扣（`false` 即 β = 0） |
 | β 的热身 / 回归窗口 / 上限 | `beta_warmup`、`beta_window`、`beta_max` | 8 次更新 / 16 次更新 / 1 |
 | 分桶数（第 1 轮和之后各轮分开，按预期单读分的分位数） | `n_buckets` | 4 |
 | 判定漂移的门槛 | `drift_z`、`drift_min_count` | 均值超过 3 个标准误，且桶内至少 48 条子任务 |
@@ -261,14 +261,14 @@ bash scripts/run_eval.sh          # 全部显卡；3 个系统 × 2 个基准 ×
 | 文件 | 改了什么 |
 |---|---|
 | `shared_reward.json` | 各轮的 Planner 和 Worker 的每一步都拿同一个回报（MATPO、WideSeek-R1 的做法） |
-| `report_level.json` | Planner 拿团队分；Worker 每份报告一个留一贡献，各步共用（SHARP 的粒度） |
+| `report_level.json` | Planner 拿团队分；Worker 每份报告一个常见的留一贡献，各步共用（SHARP 的做法） |
 | `no_luck_removal.json` | 不扣 Worker 的运气（β = 0，仍然计算和记录） |
 | `no_bucket_calibration.json` | 不做分桶校准 |
 | `first_round_stop.json` | 第 1 轮计划只看第 1 轮结束时的成绩 |
 | `no_discount.json` | 多跑一轮不打折 |
 | `no_split.json` | 不分叉，G = 6：第 2 轮起都和「在这一轮之前停下」比 |
 | `worker_report_level.json` | Planner 用完整方法，Worker 只到报告级 |
-| `keep_dependents.json` | 拿掉一份报告时，不连带拿掉接着它做的报告 |
+| `leave_one_out.json` | 贡献改成常见的留一：在跑完的整条轨迹里拿掉这份报告，看最终成绩掉多少 |
 | `terminal_weight_1.json` | w = 1，队友的运气全部进入 Worker 的 credit |
 | `lambda_1.json` | λ = 1、w = 1，Worker credit 退化为 C − V[t] |
 | `two_rounds.json` | 最多 2 轮。评测时也要带上：`EXTRA="--config configs/ablations/two_rounds.json"` |
@@ -278,7 +278,7 @@ bash scripts/run_eval.sh          # 全部显卡；3 个系统 × 2 个基准 ×
 
 开销大致和平均轮数成正比：每题 4 条根轨迹，分叉后多跑一条，平均 5 轮、每轮 4 个 Worker 时约 130 个 Worker；如果每条都跑满 20 轮，会到 600 个左右。每个 Worker 最多 20 步、16,384 token。credit 只多前向，不生成、不重跑搜索、不调判分模型：
 
-- 团队成绩：每条轨迹每一轮之后 1 次 Aggregator 前向；留一贡献：每份用来训练的、通过核查的报告 1 次；单读分：每份通过核查的报告 1 次。相同的报告集合只算一次；同一条轨迹的各个集合开头大多相同，这一段只读一次（`policy.py: logprob` 的 `alike`）。
+- 团队成绩：每条轨迹每一轮之后 1 次 Aggregator 前向；报告的贡献：每份用来训练的、通过核查的报告 1 次，只读到它自己那一轮；单读分：每份通过核查的报告 1 次。相同的报告集合只算一次；同一条轨迹的各个集合开头大多相同，这一段只读一次（`policy.py: logprob` 的 `alike`）。
 - 读数：每个 Worker 的整条对话 1 次前向，得到动手前的预期单读分和每一步之前的读数；交卷后的读数另有 1 次很短的前向。
 - 训练：每条 Planner 对话和每个抽中的 Worker 对话各 1 次前向和反向，每批做 2 步优化。
 
@@ -295,7 +295,7 @@ rolemas/
   team.py         一轮接一轮的 Planner → Workers → Aggregator，分叉和轨迹记录
   planner_ca.py   Planner credit：同一局面内比较、扣 Worker 的运气、β、分桶校准（纯 Python）
   worker_ca.py    Worker credit：读数变化上的 GAE、读数的回归目标（纯 Python）
-  credit.py       从执行完的轨迹到训练样本：团队成绩、留一贡献、单读分、读数、两种 credit
+  credit.py       从执行完的轨迹到训练样本：团队成绩、报告的贡献、单读分、读数、两种 credit
   evidence.py     报告引文的逐字核查
   prompts.py      三个角色的 prompt、每一轮之后告诉 Planner 的话和读数用的问话
   sequences.py    对话按 token 保存；训练样本的格式
@@ -311,5 +311,5 @@ rolemas/
 configs/          default.json 和消融配置
 scripts/          run_main.sh（主实验一条命令）、run_baselines.sh（只跑两个 baseline）、download_assets.py、smoke.sh、run_train.sh、
                   run_eval.sh、collect_results.py、prepare_browsecomp.py
-tests/            CPU 单测（117 个，其中 28 个需要 torch）
+tests/            CPU 单测（121 个，其中 28 个需要 torch）
 ```

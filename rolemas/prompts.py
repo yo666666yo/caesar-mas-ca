@@ -57,12 +57,16 @@ FORCE_REPORT = "\n\nNo tool calls left. Hand in your <report> now."
 
 READ_FIRST = (
     "[Reading] The team's plan for the first round is:\n{plan}\n"
-    "You are working on line {line}. Estimate how much your final report will contribute to the team's final answer."
+    "You are working on line {line}. Estimate how much better the team's final result will be than if the team stopped right "
+    "after this round without your report."
 )
 READ_LATER = (
     "[Reading] The team is in round {round}. Its answer so far is: {answer}\nThe plan for this round is:\n{plan}\n"
-    "You are working on line {line}. Estimate how much your final report will contribute to the team's final answer."
+    "You are working on line {line}. Estimate how much better the team's final result will be than if the team stopped right "
+    "after this round without your report."
 )
+# added after the hand-off when the report did not pass the evidence check: the later rounds then go on without it
+READ_NOT_SHOWN = "\nThe team does not get to see your report: {}."
 
 # A second reading, taken once before a Worker starts and only used to take the Workers' luck out of the Planner's score. What
 # it predicts depends on nothing but the question and the subtask, so it does not mention the plan.
@@ -93,14 +97,20 @@ def planner_messages(question: str, max_lines: int, source: str = "web", rounds:
             {"role": "user", "content": "Question:\n" + question}]
 
 
-def conclusion(report: str, words: int = 60) -> str:
-    """The Finding and the Candidate answer of a report, without its quotes; its beginning if it has neither."""
-    clip = lambda text: " ".join(text.split()[:words]) + (" ..." if len(text.split()) > words else "")  # noqa: E731
+def report_parts(report: str) -> Dict[str, str]:
+    """What a report says under "finding", "evidence" and "candidate answer"."""
     parts = re.split(r"(?im)^[ \t]*[-*]*[ \t]*(finding|evidence|candidate answer)[ \t]*:", report or "")
     found: Dict[str, str] = {}
     for label, text in zip(parts[1::2], parts[2::2]):
         if text.strip():
             found.setdefault(label.lower(), text)
+    return found
+
+
+def conclusion(report: str, words: int = 60) -> str:
+    """The Finding and the Candidate answer of a report, without its quotes; its beginning if it has neither."""
+    clip = lambda text: " ".join(text.split()[:words]) + (" ..." if len(text.split()) > words else "")  # noqa: E731
+    found = report_parts(report)
     lines = ["{}: {}".format(label, clip(found[label.lower()])) for label in ("Finding", "Candidate answer") if label.lower() in found]
     return "\n".join(lines) or clip(report or "")
 
@@ -122,11 +132,13 @@ def worker_start_messages(question: str, subtask: str, tool_calls: int, source: 
             {"role": "user", "content": "Question:\n{}\n\nYour subtask:\n{}".format(question, subtask)}]
 
 
-def read_message(t: int, lines: Sequence[str], line_index: int, answer: Optional[str] = None) -> str:
-    """For the Worker of one line of the plan of round t (counted from 0). answer: the team's answer before this round."""
+def read_message(t: int, lines: Sequence[str], line_index: int, answer: Optional[str] = None, status: str = E.VERIFIED) -> str:
+    """For the Worker of one line of the plan of round t (counted from 0). answer: the team's answer before this round; status:
+    of the report, once it has been handed in."""
+    end = "" if status == E.VERIFIED else READ_NOT_SHOWN.format(NOT_SHOWN[status])
     if t == 0:
-        return READ_FIRST.format(plan=render_plan(lines), line=line_index + 1)
-    return READ_LATER.format(round=t + 1, answer=answer or "(none)", plan=render_plan(lines), line=line_index + 1)
+        return READ_FIRST.format(plan=render_plan(lines), line=line_index + 1) + end
+    return READ_LATER.format(round=t + 1, answer=answer or "(none)", plan=render_plan(lines), line=line_index + 1) + end
 
 
 def aggregator_messages(question: str, reports: Sequence[tuple]) -> List[Dict]:

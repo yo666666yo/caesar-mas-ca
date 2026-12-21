@@ -322,13 +322,15 @@ class TeamTest(unittest.TestCase):
         b, question = r.rounds[0].blocks[1], T.plan_question(r, 0, 1, w.worker)
         ctx = contexts(Sample("worker", b.chat.ids, reads=T.step_reads(b, question, w.worker)))
         self.assertIn("1. Which film won Best Visual Effects in 2010\n2. Search the question itself\nYou are working on line 2.", ctx[0])
-        self.assertEqual(ctx[:1], contexts(T.start_sample(r, 0, 1, w.worker, w.cfg, "corpus")))
+        self.assertEqual(contexts(Sample("worker", b.chat.ids, reads=[T.alone_read(b, w.worker)])),
+                         contexts(T.start_sample(r, 0, 1, w.worker, w.cfg, "corpus")))              # the reading that prunes
         self.assertEqual((ctx[0].count("Search results:"), ctx[1].count("Search results:")), (0, 1))
         # what a reading sees is the conversation as the chat template would write it
         start = PR.worker_start_messages(QUESTION, b.subtask, 2, "corpus")
         ask = {"role": "user", "content": PR.read_message(0, r.rounds[0].lines, 1)}
         self.assertEqual(ctx[0], w.worker.chat(start + [ask]))
-        second, = contexts(T.start_sample(r, 1, 0, w.worker, w.cfg, "corpus"))
+        b2 = r.rounds[1].blocks[0]
+        second = contexts(Sample("worker", b2.chat.ids, reads=T.step_reads(b2, T.plan_question(r, 1, 0, w.worker), w.worker)))[0]
         self.assertIn("The team is in round 2. Its answer so far is: Paris\nThe plan for this round is:\n1. The film is Inception", second)
         self.assertNotIn("see the quote", second)                        # the reading sees the plan and the answer, not reports
         b = r.rounds[0].blocks[0]
@@ -338,6 +340,11 @@ class TeamTest(unittest.TestCase):
         self.assertEqual(hand, w.worker.chat(start + [{"role": "assistant", "content": b.steps[-1].completion}, ask]))
         self.assertIn("Finding: see the quote.", hand)
         self.assertNotIn("Search results:", hand)
+        # after the hand-off the reading also knows that a report was discarded
+        b = r.rounds[0].blocks[1]
+        gone, = contexts(T.handoff_sample(b, T.plan_question(r, 0, 1, w.worker, handed_in=True), w.worker))
+        self.assertIn("without your report.\nThe team does not get to see your report: discarded, because it quotes no evidence.", gone)
+        self.assertNotIn("does not get to see", "".join(ctx) + hand)
 
     def test_done_and_malformed_replies(self):
         w = World(FakePlanner(second=["DONE", "I think the answer is Paris.", "DONE", SECOND[3]]))
@@ -427,7 +434,9 @@ class CreditTest(unittest.TestCase):
         # the film is worth what the second round makes of it: ((0.80 - 0.01) + (0.10 - 0.01)) / 2
         self.assertAlmostEqual(a.rounds[0].blocks[0].contribution, 0.44)
         self.assertAlmostEqual(a.rounds[1].blocks[0].contribution, 0.70)
-        self.assertEqual((b.rounds[1].blocks[0].contribution, c.rounds[0].blocks[0].contribution), (0.0, 0.0))    # discarded
+        self.assertAlmostEqual(b.rounds[1].blocks[0].contribution, 0.0)                    # nothing found, and nobody came after it
+        # nothing found in the first round either, but it said so, and one of the second rounds then found the film
+        self.assertAlmostEqual(c.rounds[0].blocks[0].contribution, ((0.01 - 0.01) + (0.10 - 0.01)) / 2)
         self.assertAlmostEqual(d.rounds[1].blocks[0].contribution, 0.09)
         self.assertEqual(info["uses"], 0.25)
         self.assertAlmostEqual(info["score_mean"], (0.80 + 0.10 + 0.01 + 0.10) / 4)
@@ -439,19 +448,20 @@ class CreditTest(unittest.TestCase):
                                                     SECOND[2]: -0.9 * 0.09, SECOND[3]: 0.9 * 0.09})
         self.assertAlmostEqual(info["return_mean"], 0.9 * info["score_mean"])
 
-    def test_leaving_a_report_out_takes_everything_that_builds_on_it(self):
-        plans = [["1. A\n2. B"], ["1. C (uses report 1.1)\n2. D (uses report 1.2)"], ["1. E (uses report 2.1)\n2. F"], ["1. G (uses reports 3.1, 3.2)"]]
-        w = World(FakePlanner(*plans), n=1, rounds=4, split_prob=0.0)
-        r = w.group[0][0]
-        for b in r.blocks:                                               # all reports are shown
-            b.status = E.VERIFIED
-        for t, line in enumerate(plans):                                 # and so every reference is valid
-            r.rounds[t].uses = [T.split_uses(raw, t)[1] for raw in T.parse_plan(line[0], 2)]
-        lines = {(ln.round, ln.k): ln for ln in CR.executed_lines([w.group])}
-        self.assertEqual(CR.left_out(r, lines[0, 0]), {(0, 0), (1, 0), (2, 0), (3, 0)})             # through C and E to G
-        self.assertEqual(CR.left_out(r, lines[0, 1]), {(0, 1), (1, 1)})
-        self.assertEqual(CR.left_out(r, lines[2, 1]), {(2, 1), (3, 0)})
-        self.assertEqual(CR.left_out(r, lines[0, 0], remove_dependents=False), {(0, 0)})
+    def test_what_the_workers_do_when_they_find_nothing_is_logged(self):
+        _, _, info, _ = World().credit()
+        self.assertEqual((info["nothing_found"], info["wrong_candidate"], info["rounds_with_wrong"]), (3 / 6, 0.0, 0))
+
+        class Guesser(FakeWorker):
+            def answer(self, p):
+                reply = super().answer(p)
+                return reply.replace("</report>", "Candidate answer: Paris\n</report>") if "see the quote" in reply else reply
+        w = World(FakePlanner(first=FIRST[:1], second=["DONE", SECOND[0]]), n=1)
+        w.worker = Guesser()
+        w.team.worker.model = w.worker
+        w.group = T.run_team([T.Rollout("q1", QUESTION, "London")], w.team, StaticTools(DOCS), w.cfg, "corpus", False, Coins(True))
+        _, _, info, _ = w.credit()                                       # one half stops after the wrong answer, the other one goes on
+        self.assertEqual((info["wrong_candidate"], info["stopped_on_wrong"], info["rounds_with_wrong"]), (1.0, 0.5, 2))
 
     def test_a_cap_on_the_trained_workers(self):
         full, w = World(), World(train_workers=2)
@@ -462,11 +472,15 @@ class CreditTest(unittest.TestCase):
         self.close(self.planner_credits(ps, info), self.planner_credits(a[0], a[2]))                # ... so the Planner's credit is the same
         self.assertLessEqual(info["aggregator_passes"], a[2]["aggregator_passes"])
 
-    def test_removing_the_report_alone_underrates_groundwork(self):
-        w = World(remove_dependents=False)
+    def test_the_usual_leave_one_out_misses_what_a_report_leads_to(self):
+        w = World(worker_baseline="final")
         w.credit()
-        self.assertAlmostEqual(w.group[0][0].rounds[0].blocks[0].contribution, ((0.80 - 0.75) + (0.10 - 0.01)) / 2)
-        self.assertAlmostEqual(w.group[0][0].rounds[1].blocks[0].contribution, 0.70)
+        (a, _), (c, d) = w.group
+        self.assertAlmostEqual(a.rounds[0].blocks[0].contribution, ((0.80 - 0.75) + (0.10 - 0.01)) / 2)      # the film, 0.44 above
+        self.assertAlmostEqual(a.rounds[1].blocks[0].contribution, 0.70)
+        self.assertEqual(c.rounds[0].blocks[0].contribution, 0.0)        # whoever says that nothing was found gets nothing
+        self.assertEqual(c.rounds[0].blocks[0].readings[-1], 0.0)
+        self.assertAlmostEqual(d.rounds[1].blocks[0].contribution, 0.09)
 
     def test_first_round_judged_by_its_own_score(self):
         ps, _, info, _ = World(first_round_score="stop").credit()
@@ -508,6 +522,10 @@ class CreditTest(unittest.TestCase):
         other = CR.CreditState(w.cfg)
         other.load_state(state.state())
         self.assertEqual(other.state(), state.state())
+        # the Workers' credit leaves out the luck of those who came after them: here of city and lost, and of again and late
+        self.close({i: x.contribution for i, x in enumerate((film, city, lost, none, again, late))},
+                   {0: (0.80 - 0.01 - 0.45 + 0.10 - 0.01 + 0.04) / 2, 1: 0.70, 2: 0.0,
+                    3: (0.01 - 0.01 + 0.04 + 0.10 - 0.01 + 0.20) / 2, 4: 0.0, 5: 0.09})
 
     def test_the_expectations_of_the_first_and_of_later_rounds_are_corrected_separately(self):
         w = World()
@@ -539,10 +557,12 @@ class CreditTest(unittest.TestCase):
         a, b = on.credit(beta=1.0), off.credit(beta=1.0)
         self.assertEqual((a[2]["beta"], b[2]["beta"], b[2]["beta_fit"]), (1.0, 0.0, 1.0))
         self.assertAlmostEqual(self.planner_credits(b[0], b[2])[FIRST[0]], 0.395)                 # the plain final score
-        self.assertEqual(a[1], b[1])                                     # the readings are trained on the same targets
+        alone = [[v for v in x[1] if PR.READ_ALONE in v.context] for x in (a, b)]
+        self.assertEqual(*alone)                                         # E_k is trained on the same targets
         self.assertEqual(a[3].state(), b[3].state())                     # beta and the drift check keep their history
         self.assertEqual(a[2]["luck_abs"], b[2]["luck_abs"])
-        self.assertEqual([s.advantage for s in a[0] if s.role == "worker"], [s.advantage for s in b[0] if s.role == "worker"])
+        worth = [[r.rounds[t].blocks[0].contribution for f in w.group for r in f for t in (0, 1)] for w in (on, off)]
+        self.assertEqual([x == y for x, y in zip(*worth)], [False, True] * 4)                    # nobody comes after the second round
 
     def test_worker_step_credit_and_reading_targets(self):
         w = World()
@@ -572,8 +592,8 @@ class CreditTest(unittest.TestCase):
         w = World(FakePlanner(first=["1. Which film (guess)", FIRST[1]], second=["DONE"]))
         ps, _, info, _ = w.credit()
         b = w.group[0][0].rounds[0].blocks[0]
-        self.assertEqual((b.status, b.contribution, b.readings), (E.FABRICATED, 0.0, [0.2, 0.0]))
-        self.assertAlmostEqual(b.advantages[0], (0.0 - 0.2) + 0.95 * (-1.0 - 0.0))
+        self.assertEqual((b.status, b.contribution, b.readings), (E.FABRICATED, 0.0, [0.2, 0.2]))
+        self.assertAlmostEqual(b.advantages[0], (0.2 - 0.2) + 0.95 * (-1.0 - 0.2))
         self.assertEqual(info["status"][E.FABRICATED], 1)
         self.assertTrue(all(abs(a) < 1e-12 for a in self.planner_credits(ps, info).values()))     # nobody found anything
 

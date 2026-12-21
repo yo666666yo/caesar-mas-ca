@@ -25,8 +25,8 @@ Modes
     --mode control     no-decomposition control: in each round as many Workers as the Planner's plan has lines, the same
                        step budget, each Worker sent after the original question; after DONE nobody is sent.
                        Accuracy(decompose) - accuracy(control) is the decomposition gain reported in the paper.
-    --prune-threshold  drop a subtask before execution when the Worker model's start reading is below the
-                       threshold (needs a RoleMAS-trained Worker model, whose readings are trained).
+    --prune-threshold  drop a subtask before execution when the Worker model expects its report to be worth less than the
+                       threshold on its own (needs a RoleMAS-trained Worker model, whose readings are trained).
 
 The key is read from the environment (DEEPSEEK_API_KEY, with --search tavily also TAVILY_API_KEY); it is never an argument.
 Decoding is greedy; --samples n adds n sampled runs per question (avg@n, pass@n). The team answers after every round; its answers
@@ -47,7 +47,7 @@ from . import data as D
 from . import evidence as E
 from . import judge as J
 from . import team as T
-from .config import load_config
+from .config import ANSWERING, load_config
 from .runtime import build_tools, derive_seed, mean, spread
 from .tools import ServiceError
 
@@ -69,20 +69,21 @@ def load_bench(args):
 
 
 def prune(rollouts, t, worker, cfg, source, threshold):
-    """Drop a line of round t before execution when its start reading is below the threshold. The start reading sees the
-    question, the plan and the line, and needs no search. The best line of a plan is always kept."""
+    """Drop a line of round t before execution when the reading of T.alone_read is below the threshold: what the team score is
+    expected to be from the report of this line alone. The reading sees the question and the line, and needs no search. (The
+    readings of the Worker credit do not fit here: they count in what later rounds add.) The best line of a plan is always kept."""
     jobs, samples = [], []
     for r in rollouts:
         for k, b in enumerate(r.rounds[t].blocks):
             jobs.append(b)
             samples.append(T.start_sample(r, t, k, worker, cfg, source))
     for b, values in zip(jobs, worker.read(samples)):
-        b.readings = values
+        b.expected = values[0]
     for r in rollouts:
         blocks = r.rounds[t].blocks
-        best = max(range(len(blocks)), key=lambda k: blocks[k].readings[0], default=None)
+        best = max(range(len(blocks)), key=lambda k: blocks[k].expected, default=None)
         for k, b in enumerate(blocks):
-            b.pruned = k != best and b.readings[0] < threshold
+            b.pruned = k != best and b.expected < threshold
 
 
 def claim(part: Path) -> bool:
@@ -146,12 +147,15 @@ def requests(tools) -> int:
 
 
 def same_settings(parts: Path, settings) -> None:
-    """The saved batches in `parts` must come from the same command."""
+    """The saved batches in `parts` must come from the same command. Of the configuration only what matters for answering is
+    compared: an evaluation that was begun before a setting of the training was added or renamed goes on."""
     parts.mkdir(parents=True, exist_ok=True)
     f = parts / "settings.json"
     text = json.dumps(settings, sort_keys=True, indent=1)
     new = parts / "settings.{}".format(os.getpid())             # several programs may do this at the same time (--share)
-    if f.exists() and f.read_text() != text:
+    before = json.loads(f.read_text()) if f.exists() else json.loads(text)
+    before["config"] = {k: before["config"].get(k) for k in settings["config"]}
+    if before != json.loads(text):
         sys.exit("{} holds batches that were made with other settings. Delete this directory or choose another --out.".format(parts))
     new.write_text(text)
     new.replace(f)
@@ -247,7 +251,7 @@ def main():
     parts = out / "parts"
     same_settings(parts, dict({k: getattr(args, k) for k in ("planner_model", "worker_model", "aggregator_model", "planner_thinking",
                                                              "planner_max_new", "mode", "search", "batch", "seed")},
-                              config=dict(cfg.to_dict(), gen_tokens=0), questions=[r["qid"] for r in rows]))
+                              config={k: getattr(cfg, k) for k in ANSWERING}, questions=[r["qid"] for r in rows]))
 
     loaded = {}
 
@@ -339,7 +343,7 @@ def main():
                     "planner": [m["content"] for m in r.log if m["role"] == "assistant"],
                     "rounds": [{"plan": rd.lines, "uses": rd.uses, "meta": rd.meta,
                                 "workers": [{"subtask": b.subtask, "status": b.status, "pruned": b.pruned,
-                                             "start_reading": b.readings[0] if b.readings else None,
+                                             "expected_alone": b.expected if cfg.prune_threshold is not None else None,
                                              "steps": [[s.kind, s.completion] for s in b.steps]} for b in rd.blocks]}
                                for rd in r.rounds],
                     "answer_text": r.answer_text}, ensure_ascii=False) + "\n")

@@ -37,7 +37,7 @@ git clone https://github.com/yo666666yo/caesar-mas-ca.git && cd caesar-mas-ca
 pip install -r requirements.txt
 ```
 
-已经有这个仓库的话先 `git pull`。
+已经有这个仓库的话先 `git pull`。跑到一半也可以 pull，之后重跑同一条命令会接着跑。
 
 **第 2 步：下载模型和题目**（约 70 GB，断了重跑同一条命令）
 

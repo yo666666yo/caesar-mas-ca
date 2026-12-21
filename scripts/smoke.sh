@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end check on the real models, offline (no API key needed).
 # Optional; the main experiment does not need it. It goes through: a few rounds of generation, the credit forward passes, two clipped updates
-# with a state save in between, then three small evaluations of the result (plan, no-decomposition control, pruning by start
-# reading) on four BrowseComp-Plus test questions with the string-rule judge.
+# with a state save in between, then three small evaluations of the result (plan, no-decomposition control, pruning by the
+# expected score of a report) on four BrowseComp-Plus test questions with the string-rule judge.
 #   SWARM=... MODEL=... BCP=... INDEX=... bash scripts/smoke.sh <gpu>[,<second gpu>]          EXTRA: more settings
 # DEVICE=cpu runs the same steps without a GPU (only sensible with tiny models).
 set -eu
@@ -30,14 +30,9 @@ for r in rows:
 credits = [r["credit"] for r in rows]
 ended = sum(sum(c["ended"].values()) for c in credits)
 malformed = sum(c["malformed"] for c in credits) / ended
-later = sum(c["rounds"]["max"] > 1 for c in credits)
-uses = max(c["uses"] for c in credits)
 if malformed > 0.3:
     print("NOTE: {:.0%} of the trajectories ended with a reply that is neither DONE nor numbered lines.".format(malformed))
-if later and uses < 0.2:
-    print("NOTE: only {:.0%} of the lines after round 1 carry '(uses report r.k)'; early reports will be underrated.".format(uses))
-if malformed > 0.3 or (later and uses < 0.2):
-    print("      Please report these numbers and a few replies from samples.jsonl.")
+    print("      Please report this number and a few replies from samples.jsonl.")
 c = credits[-1]
 print("train ok: score {:.3f} (after the first round {:.3f}), {:.1f} rounds, beta {:.2f}, reports {}, {:.0f} s/update, {} GB".format(
     c["score_mean"], c["first_score_mean"], c["rounds"]["mean"], c["beta"], c["status"], rows[-1]["sec_total"], rows[-1]["max_mem_gb"]))

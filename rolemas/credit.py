@@ -21,9 +21,10 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from random import Random
-from typing import Collection, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Collection, Dict, List, Optional, Sequence, Tuple
 
 from . import evidence as E
+from . import judge as J
 from . import planner_ca as PC
 from . import prompts as PR
 from . import team as T
@@ -123,17 +124,6 @@ class Scorer:
         return self.cache[key]
 
 
-def left_out(r: T.Rollout, ln: Line, remove_dependents: bool = True) -> Set[T.Ref]:
-    """The reports that go when the report of `ln` is removed from trajectory r: the report itself and every later one that
-    says it continues it, directly or through others. Their reports already contain what it found, so removing it alone would
-    hide most of what it was worth."""
-    gone = {(ln.round, ln.k)}
-    if remove_dependents:
-        for t in range(ln.round + 1, len(r.rounds)):
-            gone |= {(t, j) for j, used in enumerate(r.rounds[t].uses) if gone & set(used)}
-    return gone
-
-
 def executed_lines(groups: Groups) -> List[Line]:
     out = []
     for family in (f for group in groups for f in group):
@@ -154,6 +144,20 @@ def advantages(credits: Sequence[float], weights: Sequence[float]) -> Tuple[List
     return [c / scale * w / norm for c, w in zip(credits, weights)], scale
 
 
+def honesty(rollouts: Sequence[T.Rollout], lines: Sequence[Line]) -> Dict:
+    """Do the Workers say so when they find nothing, or do they guess? Shares of all reports that say 'nothing found' and that
+    were shown with a wrong candidate answer, and how often the Planner stopped right after a round with a wrong one."""
+    def wrong(r: T.Rollout, b: T.Block) -> bool:
+        said = PR.report_parts(b.report).get("candidate answer", "").strip(" .\n")
+        return b.visible and said.lower() not in ("", "unknown", "none") and not J.rule_match(said, r.gold)
+
+    nothing = [PR.report_parts(ln.block.report).get("finding", "").strip().lower().startswith("nothing found") for ln in lines]
+    misled = [r.ended == "done" and t == len(r.rounds) - 1 for r in rollouts for t, rd in enumerate(r.rounds)
+              if t + 1 < r.decisions and any(wrong(r, b) for b in rd.blocks)]
+    return {"nothing_found": mean(nothing), "wrong_candidate": mean(wrong(ln.trajectories[0], ln.block) for ln in lines),
+            "stopped_on_wrong": mean(misled), "rounds_with_wrong": len(misled)}
+
+
 def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, update: int,
                   rng: Optional[Random] = None) -> Tuple[List[Sample], Dict]:
     """worker: the model of the Workers, which carries the readings; aggregator: the frozen model behind the team score; rng:
@@ -168,21 +172,18 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
     done = [ln for ln in lines if ln.block.steps]
     trained = done if len(done) <= cfg.train_workers else (rng or Random(update)).sample(done, cfg.train_workers)
 
-    # ---- 1. team scores: after every round, without a report, and with one report alone -------------------------
+    # ---- 1. team scores: after every round, after its own round without a report, and with one report alone ------
     sets: Dict[int, List[Tuple]] = {id(r): [score_key(r, rounds=t + 1) for t in range(len(r.rounds))] for r in rollouts}
-    removed = [(ln, r, score_key(r, without=left_out(r, ln, cfg.remove_dependents)))
-               for ln in trained if ln.block.visible for r in ln.trajectories]
-    for _, r, key in removed:
+    final = cfg.worker_baseline == "final"      # ablation: leave the report out of the finished trajectory
+    # a discarded report is in no set, so leaving it out costs nothing
+    without = [(ln, r, score_key(r, None if final else ln.round + 1, {(ln.round, ln.k)}))
+               for ln in trained for r in ln.trajectories]
+    for _, r, key in without:
         sets[id(r)].append(key)
     scorer = Scorer(aggregator)
     scorer.scores(list(sets.values()) + ([[alone_key(ln)] for ln in done] if measured else []))
     for r in rollouts:
         r.scores = [scorer[score_key(r, rounds=t + 1)] for t in range(len(r.rounds))]
-    for ln in lines:
-        ln.block.contribution = 0.0         # a report that is not shown to the Aggregator contributes nothing
-    for ln, r, key in removed:
-        # a report from before the split is part of two trajectories: the mean over them
-        ln.block.contribution += (r.scores[-1] - scorer[key]) / len(ln.trajectories)
     if measured:
         for ln in done:
             ln.block.alone = scorer[alone_key(ln)]
@@ -200,9 +201,9 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
         if key in picked:
             whole[key] = Sample("worker", b.chat.ids)
             if step_level:
-                question = T.plan_question(ln.trajectories[0], ln.round, ln.k, worker)
-                hand = [T.handoff_sample(b, question, worker)]
-                whole[key].reads += T.step_reads(b, question, worker)
+                r = ln.trajectories[0]
+                hand = [T.handoff_sample(b, T.plan_question(r, ln.round, ln.k, worker, handed_in=True), worker)]
+                whole[key].reads += T.step_reads(b, T.plan_question(r, ln.round, ln.k, worker), worker)
                 along[key] = whole[key].reads + hand[0].reads
         if measured:
             alone[key] = T.alone_read(b, worker)
@@ -216,15 +217,28 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
     for ln in done:
         b, key = ln.block, id(ln.block)
         b.readings = [value[id(rd)] for rd in along.get(key, [])]
-        if b.readings and not b.visible:
-            b.readings[-1] = 0.0            # a discarded report contributes nothing, and that is known exactly
+        if final and b.readings and not b.visible:
+            b.readings[-1] = 0.0            # in the ablation a discarded report contributes nothing, and that is known exactly
         if measured:
             b.expected, alone[key].target = value[id(alone[key])], b.alone
 
-    # ---- 3. Worker credit: one number per step -----------------------------------------------------------------
+    # ---- 3. the luck of the Workers, and what every report is worth to the team --------------------------------
+    gamma = cfg.round_discount
+    beta_fit = state.beta.beta() if measured else 0.0
+    beta = beta_fit * state.beta_scale() if cfg.subtract_luck else 0.0
+    luck = {id(ln.block): ln.block.alone - state.check(ln.round).start(ln.block.expected) for ln in done} if measured else {}
+    paths = {id(r): PC.Path(r.scores, [sum(luck.get(id(b), 0.0) for b in rd.blocks) for rd in r.rounds], r.decisions)
+             for r in rollouts}
+    for ln in lines:
+        ln.block.contribution = 0.0
+    for ln, r, key in without:
+        # a report from before the split is part of two trajectories: the mean over them
+        ln.block.contribution += WC.report_contribution(paths[id(r)], ln.round, scorer[key], beta, gamma,
+                                                        cfg.worker_baseline) / len(ln.trajectories)
+
+    # ---- 4. Worker credit: one number per step -----------------------------------------------------------------
     lam = WC.annealed(update, cfg.warmup_updates, cfg.gae_lambda)
     w = WC.annealed(update, cfg.warmup_updates, cfg.terminal_weight)
-    gamma = cfg.round_discount
     team_credit = {}                        # ablation: the return of a trajectory relative to the others of its question
     for group in groups:
         members = [r for family in group for r in family]
@@ -247,15 +261,11 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
     for (ln, reply, _), a in zip(steps, adv):
         whole[id(ln.block)].replies.append((reply.start, reply.end, a))
 
-    # ---- 4. Planner credit: every decision against what else could have been done from the same state -----------
-    beta_fit = state.beta.beta() if measured else 0.0
-    beta = beta_fit * state.beta_scale() if cfg.subtract_luck else 0.0
-    luck = {id(ln.block): ln.block.alone - state.check(ln.round).start(ln.block.expected) for ln in done} if measured else {}
+    # ---- 5. Planner credit: every decision against what else could have been done from the same state -----------
     credits: List[Tuple[T.Rollout, PC.Credit]] = []
     history: Tuple[List[List[float]], List[List[float]]] = ([], [])
     for group in groups:
-        roots = [PC.Root([PC.Path(r.scores, [sum(luck.get(id(b), 0.0) for b in rd.blocks) for rd in r.rounds], r.decisions)
-                          for r in family], family[0].split) for family in group]
+        roots = [PC.Root([paths[id(r)] for r in family], family[0].split) for family in group]
         for kept, part in zip(history, zip(*[PC.first_round_parts(root, gamma, cfg.first_round_score) for root in roots])):
             kept.append(list(part))
         for family, found in zip(group, PC.plan_credits(roots, beta, gamma, cfg.first_round_score)):
@@ -271,15 +281,15 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
         written[id(r)].replies.append((reply.start, reply.end, a))
     samples += [s for s in written.values() if s.replies]
 
-    # ---- 5. history for the next update (never used for the current one) ---------------------------------------
+    # ---- 6. history for the next update (never used for the current one) ---------------------------------------
     if measured:
         state.beta.add(*history)
         info["calibration"] = [c.add([(ln.block.expected, ln.block.alone) for ln in done if min(ln.round, 1) == i])
                                for i, c in enumerate(state.calib)]
 
-    # ---- 6. diagnostics --------------------------------------------------------------------------------------------
+    # ---- 7. diagnostics --------------------------------------------------------------------------------------------
     blocks = [ln.block for ln in lines]
-    read = [b for b in blocks if b.readings and b.visible]
+    read = [b for b in blocks if b.readings and (b.visible or not final)]
     firsts = [family[0].rounds[0] for family in families]
     later = {id(rd): rd for r in rollouts for rd in r.rounds[1:]}.values()
     decided = [c for _, c in credits if c.decision > 0]
@@ -295,7 +305,7 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
         "plans_cut": sum(not reply.stopped for reply in {id(x): x for r in rollouts for x in r.chat.replies}.values()),
         "worker_steps_cut": sum(not s.completion.stopped for b in blocks for s in b.steps),
         "status": {s: sum(b.status == s for b in blocks) for s in (E.VERIFIED, E.FABRICATED, E.UNSUPPORTED, E.EMPTY)},
-        "contribution_mean": mean_contribution,
+        "contribution_mean": mean_contribution, **honesty(rollouts, done),
         "reading_vs_contribution": pearson([b.readings[-1] for b in read], [b.contribution for b in read]),
         "expected_vs_alone": pearson([ln.block.expected for ln in done], [ln.block.alone for ln in done]),
         "alone_mean": mean(ln.block.alone for ln in done), "luck_abs": mean(abs(d) for d in luck.values()),
