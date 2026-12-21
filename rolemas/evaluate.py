@@ -85,7 +85,16 @@ def prune(rollouts, t, worker, cfg, source, threshold):
             b.pruned = k != best and b.readings[0] < threshold
 
 
-def run(rows, n_per_question, greedy, team, tools, cfg, source, args, seed, parts):
+def claim(part: Path) -> bool:
+    """With --share several programs work on the batches of one evaluation; whoever creates this file does the batch."""
+    try:
+        os.close(os.open(str(part.with_suffix(".claim")), os.O_CREAT | os.O_EXCL))
+        return True
+    except FileExistsError:
+        return False
+
+
+def run(rows, n_per_question, greedy, team, tools, cfg, source, args, seed, parts, stats):
     """The trajectories of all questions, args.batch at a time. Every finished batch is saved in the directory `parts`, so that an
     evaluation that is started again goes on from there."""
     import torch
@@ -104,18 +113,26 @@ def run(rows, n_per_question, greedy, team, tools, cfg, source, args, seed, part
     rollouts = []
     for s in range(0, len(starts), args.batch):
         part, t0, before = parts / "{}_{:05d}.pkl".format("greedy" if greedy else "sampled", s), time.time(), requests(tools)
+        if args.share and (part.exists() or not claim(part)):
+            continue
         if part.exists():
             print("[eval] the next batch was finished before", flush=True)
-            done, tokens = pickle.loads(part.read_bytes())
+            done, tokens, *more = pickle.loads(part.read_bytes())
+            asked = more[0] if more else {}
             for role, n in zip(roles, tokens):
                 role.tokens += n
+        elif args.collect:
+            sys.exit("{} is missing: a batch is not finished yet".format(part))
         else:
-            tokens = [role.tokens for role in roles]
+            tokens, asked = [role.tokens for role in roles], dict(getattr(tools, "stats", {}))
             families = T.run_team(starts[s:s + args.batch], team, tools, cfg, source, greedy, on_plan=on_plan)
             done = [r for family in families for r in family]
             tokens = [role.tokens - n for role, n in zip(roles, tokens)]
-            part.with_suffix(".tmp").write_bytes(pickle.dumps((done, tokens)))
+            asked = {name: n - asked.get(name, 0) for name, n in getattr(tools, "stats", {}).items()}
+            part.with_suffix(".tmp").write_bytes(pickle.dumps((done, tokens, asked)))
             part.with_suffix(".tmp").replace(part)
+        for name, n in asked.items():
+            stats[name] = stats.get(name, 0) + n
         rollouts += done
         calls = [sum(b.tool_calls for b in r.blocks) for r in done]
         print("[eval] {} / {} questions done | {} | this batch: {:.1f} rounds and {:.0f} tool calls per question, {} new web requests, "
@@ -133,9 +150,11 @@ def same_settings(parts: Path, settings) -> None:
     parts.mkdir(parents=True, exist_ok=True)
     f = parts / "settings.json"
     text = json.dumps(settings, sort_keys=True, indent=1)
+    new = parts / "settings.{}".format(os.getpid())             # several programs may do this at the same time (--share)
     if f.exists() and f.read_text() != text:
         sys.exit("{} holds batches that were made with other settings. Delete this directory or choose another --out.".format(parts))
-    f.write_text(text)
+    new.write_text(text)
+    new.replace(f)
 
 
 def grade(rollouts, texts, match, judge):
@@ -193,6 +212,9 @@ def main():
     ap.add_argument("--samples", type=int, default=0, help="extra sampled runs per question")
     ap.add_argument("--limit", type=int, default=0, help="smoke runs: only the first n questions")
     ap.add_argument("--batch", type=int, default=64, help="rollouts per pass (progress and memory)")
+    ap.add_argument("--share", action="store_true", help="one of several programs, each on its own GPUs, that divide the batches of this "
+                                                         "evaluation among them (scripts/run_eval.sh)")
+    ap.add_argument("--collect", action="store_true", help="after --share: grade the finished batches; no GPU is used")
     ap.add_argument("--config", default="")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     ap.add_argument("--prune-threshold", type=float, default=None)
@@ -219,7 +241,7 @@ def main():
         rows = rows[:args.limit]
     tools, source = build_tools(args.search, args.index, args.cache, args.max_requests)
     judge = None
-    if args.judge == "deepseek":
+    if args.judge == "deepseek" and not args.share:
         judge = J.LLMJudge(args.judge_url, args.judge_model, args.judge_key_env)
         judge.check()
     parts = out / "parts"
@@ -243,13 +265,16 @@ def main():
                                  enable_thinking=thinking)
         return loaded[key]
 
-    planner, worker, aggregator = load(args.planner_model, planner=True), load(args.worker_model), load(args.aggregator_model)
-    if args.take_turns:
+    planner = worker = aggregator = None
+    if not args.collect:
+        planner, worker, aggregator = load(args.planner_model, planner=True), load(args.worker_model), load(args.aggregator_model)
+    if args.take_turns and not args.collect:
         Turns([planner], [worker, aggregator])
 
     def make_team():
         return T.Team(T.Role(planner, args.planner_max_new), T.Role(worker), T.Role(aggregator))
 
+    asked = {}                                          # web requests, those of earlier and other programs included
     match = J.gaia_match if args.bench == "gaia" else J.rule_match
     result = {"bench": args.bench, "mode": args.mode, "planner_model": args.planner_model,
               "worker_model": args.worker_model, "aggregator_model": args.aggregator_model, "n_questions": len(rows),
@@ -260,7 +285,9 @@ def main():
             continue
         t0 = time.time()
         team = make_team()
-        rollouts = run(rows, n, mode == "greedy", team, tools, cfg, source, args, derive_seed("eval", args.seed, mode), parts)
+        rollouts = run(rows, n, mode == "greedy", team, tools, cfg, source, args, derive_seed("eval", args.seed, mode), parts, asked)
+        if args.share:
+            continue
         preds = [T.extract_answer(r.answer_text) for r in rollouts]
         rule, llm, unparsed = grade(rollouts, [r.answer_text for r in rollouts], match, judge)
         main_score = llm if llm is not None else rule
@@ -316,7 +343,10 @@ def main():
                                              "steps": [[s.kind, s.completion] for s in b.steps]} for b in rd.blocks]}
                                for rd in r.rounds],
                     "answer_text": r.answer_text}, ensure_ascii=False) + "\n")
-    result["tool_stats"] = getattr(tools, "stats", {})
+    if args.share:
+        print("[eval] no batch is left for this program", flush=True)
+        return
+    result["tool_stats"] = asked
     if judge is not None:
         result["judge_stats"] = judge.stats
     (out / "per_question.json").write_text(json.dumps(per_q, ensure_ascii=False, indent=1))

@@ -10,6 +10,10 @@ never updated. So the team before training is exactly the SearchSwarm-30B-A3B ro
 is answered and scored by the same Aggregator. Planner samples update the Planner model; Worker samples and the regression
 of the readings update the Worker model.
 
+Many GPUs: start it with torchrun, one process per GPU (scripts/run_train.sh does). The work is dealt out to all of them (crew.py),
+and both models are trained with all their parameters, which are spread over the GPUs (shards.py). The rest of this text is about
+one or two GPUs, where the Planner is trained with LoRA instead.
+
 One GPU with 80 GB is enough with --take-turns: either the Planner is on it or the Workers and the Aggregator are. With a second
 one, --planner-device cuda:1 saves the moving.
 
@@ -139,8 +143,14 @@ def main():
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")     # the cache changes its size all the time
     import torch
 
+    from .crew import Crew, Member
     from .policy import Policy, Turns
 
+    crew = Crew(args.device) if int(os.environ.get("WORLD_SIZE", 1)) > 1 else None
+    if crew:
+        args.device, args.planner_device, args.take_turns = crew.device, "", False
+    first = crew is None or crew.first          # the process that writes the files and prints
+    everybody_waits = crew.wait if crew else lambda: None
     cfg = load_config(args.config or None, args.set)
     if args.seed is not None:
         cfg.seed = args.seed
@@ -167,14 +177,23 @@ def main():
         # thinking stays off for every model, in training and in the evaluation of every team
         return Policy(path, seed=cfg.seed, offload=args.offload, weight_decay=cfg.weight_decay, train_tokens=cfg.train_tokens,
                       readout_plus=cfg.readout_plus, readout_minus=cfg.readout_minus, on_cpu=args.take_turns,
-                      readout_scale=cfg.readout_scale, temperature=cfg.temperature, top_k=cfg.top_k,
+                      readout_scale=cfg.readout_scale, temperature=cfg.temperature, top_k=cfg.top_k, crew=crew,
                       **dict(dict(lr=cfg.lr, device=args.device, gen_tokens=cfg.gen_tokens), **how))
 
+    if crew:                                    # many GPUs: all parameters of both models, each process keeps a part (shards.py)
+        cfg.lora_rank = 0
+        models = {name: Member(load_policy(path, lr=lr, gen_tokens=tokens, holder=crew.rank in crew.holds[name]), crew, name)
+                  for name, path, lr, tokens in (("planner", args.planner_model, cfg.lr, cfg.planner_gen_tokens),
+                                                 ("worker", args.worker_model, cfg.lr, cfg.gen_tokens))}
+        aggregator = Member(load_policy(args.aggregator_model, trainable=False, holder=crew.rank in crew.holds["aggregator"]),
+                            crew, "aggregator")
+        print("[{}] ready: process {} of {}".format(crew.device, crew.rank, crew.size), flush=True)
     lora = dict(lr=cfg.planner_lr, lora_rank=cfg.lora_rank, lora_alpha=cfg.lora_alpha) if cfg.lora_rank else {}
-    models = {"planner": load_policy(args.planner_model, device=args.planner_device or args.device,
-                                     gen_tokens=cfg.planner_gen_tokens, **lora),
-              "worker": load_policy(args.worker_model)}
-    aggregator = load_policy(args.aggregator_model, trainable=False)
+    if not crew:
+        models = {"planner": load_policy(args.planner_model, device=args.planner_device or args.device,
+                                         gen_tokens=cfg.planner_gen_tokens, **lora),
+                  "worker": load_policy(args.worker_model)}
+        aggregator = load_policy(args.aggregator_model, trainable=False)
     if args.take_turns:
         Turns([models["planner"]], [models["worker"], aggregator])
     team = T.Team(T.Role(models["planner"]), T.Role(models["worker"]), T.Role(aggregator))
@@ -188,27 +207,35 @@ def main():
             model.load(str(state_dir / "models" / name))
         state.load_state(saved["credit"])
         start, skipped_in_row = saved["updates"], saved.get("skipped_in_row", 0)
-        for name in ("log.jsonl", "dev.jsonl", "samples.jsonl"):   # rows after the saved state are redone
+        for name in ("log.jsonl", "dev.jsonl", "samples.jsonl") if first else ():   # rows after the saved state are redone
             f = out / name
             if f.exists():
                 keep = [l for l in f.read_text().splitlines() if l.strip()
                         and (json.loads(l)["update"] < start or (name == "dev.jsonl" and json.loads(l)["update"] == start))]
                 f.write_text("".join(l + "\n" for l in keep))
-        print("resumed at update", start, flush=True)
-    else:
+        everybody_waits()
+        if first:
+            print("resumed at update", start, flush=True)
+    elif first:
         for name in ("log.jsonl", "dev.jsonl", "samples.jsonl"):
             (out / name).unlink(missing_ok=True)
         (out / "config.json").write_text(json.dumps({"config": cfg.to_dict(), "args": vars(args)}, indent=1))
 
     def save_state(u):
         tmp = out / "state.tmp"
-        shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir()
+        if first:
+            shutil.rmtree(tmp, ignore_errors=True)
+            tmp.mkdir()
+        everybody_waits()
         save_models(models, tmp / "models", with_master=True)
+        everybody_waits()
+        if not first:
+            return everybody_waits()
         (tmp / "state.json").write_text(json.dumps({"updates": u, "credit": state.state(),
                                                     "skipped_in_row": skipped_in_row}))
         shutil.rmtree(state_dir, ignore_errors=True)
         tmp.rename(state_dir)
+        everybody_waits()
 
     def run_dev(u):
         if not dev_rows:
@@ -216,6 +243,8 @@ def main():
         t = time.time()
         rec = dev_eval(team, tools, dev_rows, cfg, source, cfg.seed)
         rec.update(update=u, seconds=round(time.time() - t, 1))
+        if not first:
+            return
         append_json(out / "dev.jsonl", rec)
         print("[dev] u={} accuracy_rule={:.3f} (n={})".format(u, rec["accuracy_rule"], rec["n"]), flush=True)
 
@@ -224,7 +253,7 @@ def main():
     P, G = cfg.questions_per_update, cfg.plans_per_question
     for u in range(start, cfg.updates):
         t0 = time.time()
-        torch.manual_seed(derive_seed("rollout", cfg.seed, u))
+        torch.manual_seed(derive_seed("rollout", cfg.seed, u, *([crew.rank] if crew else [])))
         ids = question_ids(len(train_rows), cfg.seed, u, P)
         for role in (team.planner, team.worker, team.aggregator):
             role.tokens = 0
@@ -236,6 +265,8 @@ def main():
         t1 = time.time()
         samples, info = CR.assign_credit(groups, models["worker"], aggregator, cfg, state, u,
                                          rng=Random(derive_seed("workers", cfg.seed, u)))
+        if crew:
+            crew.check_same([info["score_mean"], info["worker_scale"], info["planner_scale"], len(samples)])
         t_credit = time.time() - t1
         t2 = time.time()
         upd = update_models(models, samples, cfg)
@@ -254,19 +285,21 @@ def main():
                "sec_generate": round(t_gen, 1), "sec_credit": round(t_credit, 1),
                "sec_update": round(time.time() - t2, 1), "sec_total": round(time.time() - t0, 1),
                "max_mem_gb": round(max([torch.cuda.max_memory_allocated(d) for d in range(torch.cuda.device_count())] or [0]) / 2 ** 30, 1)}
-        append_json(out / "log.jsonl", rec)
-        print("[u{}] S={:.3f} (first round {:.3f}) acc={:.3f} beta={:.2f} rounds={:.1f} gen={:.0f}s credit={:.0f}s total={:.0f}s".format(
-            u, info["score_mean"], info["first_score_mean"], rec["accuracy_rule_sampled"], info["beta"],
-            info["rounds"]["mean"], t_gen, t_credit, rec["sec_total"]), flush=True)
-        if u == start:
+        if first:
+            append_json(out / "log.jsonl", rec)
+            print("[u{}] S={:.3f} (first round {:.3f}) acc={:.3f} beta={:.2f} rounds={:.1f} gen={:.0f}s credit={:.0f}s total={:.0f}s".format(
+                u, info["score_mean"], info["first_score_mean"], rec["accuracy_rule_sampled"], info["beta"],
+                info["rounds"]["mean"], t_gen, t_credit, rec["sec_total"]), flush=True)
+        if first and u == start:
             describe_update(info, rec, cfg.updates - u - 1)
-        if u == 0 or (u + 1) % 5 == 0:
+        if first and (u == 0 or (u + 1) % 5 == 0):
             for b, r in enumerate(families[0]):                 # one trajectory, or the two halves of a split one
                 append_json(out / "samples.jsonl", dict(update=u, branch=b, **sample_record(r)))
         if skipped_in_row >= 3:
-            (out / "stopped.json").write_text(json.dumps({"update": u, "reason": "three non-finite updates in a row",
-                                                          "last": upd}))
             run_dev(u + 1)
+            if first:
+                (out / "stopped.json").write_text(json.dumps({"update": u, "reason": "three non-finite updates in a row",
+                                                              "last": upd}))
             return
         if cfg.dev_every and (u + 1) % cfg.dev_every == 0 and u + 1 < cfg.updates:
             run_dev(u + 1)
@@ -274,6 +307,9 @@ def main():
             save_state(u + 1)
     run_dev(cfg.updates)
     save_models(models, out / "final_model")
+    everybody_waits()
+    if not first:
+        return
     (out / "credit_state.json").write_text(json.dumps(state.state()))
     (out / "done.json").write_text(json.dumps({"updates": cfg.updates, "time": time.strftime("%Y-%m-%dT%H:%M:%S")}))
     shutil.rmtree(state_dir, ignore_errors=True)

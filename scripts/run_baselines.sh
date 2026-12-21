@@ -6,7 +6,7 @@
 #
 #   source /data/rolemas/paths.sh
 #   export DEEPSEEK_KEY_FILE=...                              # or DEEPSEEK_API_KEY
-#   nohup bash scripts/run_baselines.sh 0 > baselines.log 2>&1 &         # GPU 0; "0 1": one team on each GPU, the 30B Planner on GPU 1
+#   nohup bash scripts/run_baselines.sh > baselines.log 2>&1 &           # all GPUs of the machine; or a list like 0,1,2,3
 #
 # Start it again after an interruption, it goes on after the last finished batch.
 # Optional: MAX_REQUESTS (default 100000; 0: no limit): it stops when so many web requests have been sent in total.
@@ -21,13 +21,7 @@ done
 export MODES=decompose EXTRA="--max-requests ${MAX_REQUESTS:-100000} ${EXTRA:-}"
 mkdir -p "$RESULTS"
 git -C "$ROOT" rev-parse HEAD > "$RESULTS/commit.txt" 2> /dev/null
-if [ $# -ge 2 ]; then
-  SYSTEMS=qwen3 bash "$HERE/run_eval.sh" "$1" &
-  SYSTEMS=swarm bash "$HERE/run_eval.sh" "$2" &
-  wait
-else
-  SYSTEMS="qwen3 swarm" bash "$HERE/run_eval.sh" "${1:-0}"
-fi
+SYSTEMS="qwen3 swarm" bash "$HERE/run_eval.sh" "$*"
 missing=""
 for out in gaia_qwen3 gaia_swarm browsecomp_qwen3 browsecomp_swarm; do
   [ -e "$RESULTS/${out}_decompose/result.json" ] || missing="$missing $out"

@@ -9,7 +9,7 @@ set -eu
 . "$(dirname "$0")/env.sh"
 need SWARM MODEL BCP INDEX
 DEVICE=${DEVICE:-cuda}
-place "${1:-0}"
+gpus "${1:-0}"; place "$GPUS"
 EXTRA=${EXTRA:-}
 OUT=$RUNS/smoke
 rm -rf "$OUT" "$RESULTS/smoke_plan" "$RESULTS/smoke_control" "$RESULTS/smoke_prune"

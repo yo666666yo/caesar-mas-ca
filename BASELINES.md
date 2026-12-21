@@ -22,7 +22,7 @@
 ## 2. 开始之前需要人提供
 
 - 能访问私有仓库 `yo666666yo/caesar-mas-ca` 的 GitHub 账号。
-- 一台能联网的 Linux 机器，一张 80 GB 显存的 NVIDIA 显卡（SearchSwarm-30B-A3B 的权重就要 61 GB；有两张卡可以两组同时跑），约 80 GB 内存，约 90 GB 空闲磁盘，Python 3.10 或以上。
+- 一台能联网的 Linux 机器，一张 80 GB 显存的 NVIDIA 显卡（SearchSwarm-30B-A3B 的权重就要 61 GB；有几张用几张，越多越快），约 80 GB 内存，约 90 GB 空闲磁盘，Python 3.10 或以上。
 - 一个 DeepSeek key，账户里有余额，搜索和判分都用它。建议先充 100 美元，费用见第 4 节。
 - 一个已经在 [GAIA 页面](https://huggingface.co/datasets/gaia-benchmark/GAIA)上同意条款的 Hugging Face 账号。没有的话，第 2 步下载时加 `--gaia-source modelscope`。
 
@@ -58,15 +58,16 @@ export DEEPSEEK_API_KEY=...        # 或者 export DEEPSEEK_KEY_FILE=<权限 600
 **第 4 步：开跑**
 
 ```bash
-nohup bash scripts/run_baselines.sh 0 > baselines.log 2>&1 &
+nohup bash scripts/run_baselines.sh > baselines.log 2>&1 &
 ```
 
-- `0` 是显卡编号。有两张卡就写 `0 1`，两组各用一张卡同时跑，SearchSwarm 那一组在第二张上，那张必须有 80 GB。
-- SearchSwarm 只在写计划时搬上显卡，Worker 干活时它待在内存里，这是正常的。显存不够时程序会自己调小批量再继续，不影响结果。
+- 默认用这台机器上的全部显卡：题目分给多个程序同时做，Qwen3-4B 组每张卡一个，SearchSwarm 组每两张卡一个。只用一部分就写编号，例如 `run_baselines.sh 0,1,2,3`。
+- 用旧版代码做到一半的评测不能直接接着跑：在 `$RESULTS` 里删掉那一组还没有 `result.json` 的目录再开始。已经做完的会跳过，搜过的结果在 `$CACHE` 里，不会重复收费。
+- 只有一张卡时，SearchSwarm 只在写计划时搬上显卡，Worker 干活时它待在内存里，这是正常的。显存不够时程序会自己调小批量再继续，不影响结果。
 
 ## 4. 跑的时候看什么
 
-`baselines.log` 里是正在跑第几个评测，每个评测的详细输出在 `results/<结果目录>.out`。每做完 64 题打印一行：
+`baselines.log` 里是正在跑第几个评测，每个评测的详细输出在 `results/<结果目录>.<程序号>.out`（只有一个程序时是 `results/<结果目录>.out`）。每做完一批（多个程序时一批 8 题，否则 64 题）打印一行，题数只算这个程序自己做的：
 
 ```text
 [eval] 64 / 127 questions done | 2026-12-22 03:10:00 | this batch: 6.2 rounds and 41 tool calls per question, 2380 new web requests, 95 min
@@ -76,7 +77,7 @@ nohup bash scripts/run_baselines.sh 0 > baselines.log 2>&1 &
 
 **费用。** 搜索按成功的次数收费，每千次 0.75 美元（[官网价目表](https://api-docs.deepseek.com/quick_start/pricing)，2026-12-21）；网页正文随搜索结果一起返回，打开网页一般不再收费。每题最多 20 轮、每轮 4 个 Worker、每个 Worker 19 次搜索或打开网页，也就是最多 1,520 次请求，实际多少取决于模型几轮停下。判分另外估计要几美元（实测每次约 400 个输入 token、400 个输出 token）。搜索和判分在 2026-12-21 用真的 key 试过，都正常。
 
-**请求总数到 100,000 次（约 75 美元）时脚本会自己停下**，免得账单失控。这时把 `baselines.log` 的结尾和已经打印的 `[eval]` 行发给负责人，确认预算后用更大的上限接着跑，例如 `MAX_REQUESTS=200000 bash scripts/run_baselines.sh 0`；`MAX_REQUESTS=0` 表示不设上限。
+**请求总数到 100,000 次（约 75 美元）时脚本会自己停下**，免得账单失控。这时把 `baselines.log` 的结尾和已经打印的 `[eval]` 行发给负责人，确认预算后用更大的上限接着跑，例如 `MAX_REQUESTS=200000 bash scripts/run_baselines.sh`；`MAX_REQUESTS=0` 表示不设上限。
 
 ## 5. 停下来了怎么办
 

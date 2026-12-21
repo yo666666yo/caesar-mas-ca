@@ -140,10 +140,12 @@ class Role:
         """The next message of a conversation whose last reply is finished."""
         chat.ids += self.model.template.closing(chat.ids[-1]) + self.model.template.message(message)
 
-    def converse(self, chats: List[Conversation], act: Callable, max_new: int, greedy: bool = False) -> None:
+    def converse(self, chats: List[Conversation], act: Callable, max_new: int, greedy: bool = False, items: Optional[List] = None) -> None:
+        """items: the objects that act() writes to, one per conversation; with many GPUs they are exchanged (crew.py)."""
         if chats:
             before = sum(r.n_tokens for c in chats for r in c.replies)
-            self.model.converse(chats, act, self.max_new or max_new, greedy)
+            more = {"items": items} if items is not None and getattr(self.model, "exchanges", False) else {}
+            self.model.converse(chats, act, self.max_new or max_new, greedy, **more)
             self.tokens += sum(r.n_tokens for c in chats for r in c.replies) - before
 
     def ask(self, chats: List[Conversation], max_new: int, greedy: bool = False) -> None:
@@ -329,7 +331,7 @@ def run_workers(jobs: Sequence[Tuple[str, Block]], worker: Role, tools, cfg, sou
             out.append(shown.get(i))
         return out
 
-    worker.converse([b.chat for _, b in todo], act, cfg.max_new_report, greedy)
+    worker.converse([b.chat for _, b in todo], act, cfg.max_new_report, greedy, items=[b for _, b in todo])
 
 
 # ---- Aggregator ----------------------------------------------------------------------------------------------------

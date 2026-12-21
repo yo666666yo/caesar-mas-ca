@@ -2,7 +2,7 @@
 
 团队是 Planner → 并行 Worker → Aggregator，一轮接一轮地工作，最多 20 轮：每一轮 Planner 派出最多 4 个 Worker，Aggregator 根据到目前为止的全部报告作答，Planner 看到每份报告的结论和这个答案后再派下一轮，或者回复 DONE 结束。每个 Worker 最多 20 步（19 次搜索或打开网页，再交报告）。
 
-- **Planner** 从 SearchSwarm-30B-A3B 出发，用我们的 Planner credit 继续训练（LoRA）。
+- **Planner** 从 SearchSwarm-30B-A3B 出发，用我们的 Planner credit 继续训练（全部参数）。
 - **Worker** 从 Qwen3-4B-Instruct-2507 出发，用我们的 Worker credit 训练（全部参数）。
 - **Aggregator** 是一份冻结的 Qwen3-4B-Instruct-2507，不训练。所有对比的团队都用同一份，团队成绩也由它算。
 
@@ -11,13 +11,13 @@
 **现状**
 
 - 没有跑过任何实验，仓库里没有任何结果数字。
-- 单测共 115 个，含依赖 torch 的 26 个，全部通过。
+- 单测共 117 个，含依赖 torch 的 28 个，全部通过。其中 2 个用多个进程模拟多张卡：3 个进程一起算出的更新、分数和读数与单进程一致，断点续跑和换进程数续跑也一致。
 - 完整流程（训练、断点续跑、评测、冒烟脚本）只在 CPU 上用随机初始化的小模型跑通过（Planner 用的是同样结构的 MoE 小模型）。**没有在 GPU 上、也没有用真正的权重跑过**，显存和耗时都没有实测，DeepSeek 的搜索、打开网页和判分已经用真的 key 单独试过，都正常。出错请把报错发回来，不要自己改代码绕过去。
 - **之前拉过代码的请先 `git pull`**。2026-12-21 起 Planner 从 WideSeek-R1-4b 换成 SearchSwarm-30B-A3B，团队放开到最多 20 轮，Worker 放开到最多 20 步，两种 credit 的算法也跟着改过。用更早的 commit 训练出来的结果和现在的论文对不上，也不能从它的存档续跑。以前下载的 Qwen3-4B、数据和 BM25 索引都还能用，只要再下载 SearchSwarm（见第 2 步）。
 
 ## 一、跑主实验
 
-需要一张 80 GB 的卡（有两张更快）、约 180 GB 内存（两张卡时约 100 GB）、约 200 GB 磁盘（模型和数据约 75 GB，存档约 120 GB），Python 3.10 或以上。这些是按参数量估算的，没有实测。
+需要 6 张以上 80 GB 的卡（例如 A100 80 GB），有几张就用几张，建议 16 张；内存合计约 500 GB（多台机器时分摊），共享磁盘约 1 TB（模型和数据约 75 GB，续跑用的存档约 420 GB，写新存档时新旧并存），Python 3.10 或以上。这些是按参数量估算的，没有实测。磁盘不够就加 `EXTRA="--set save_every=0"`，不存档，但断了只能从头跑。
 
 **1. 装环境**
 
@@ -42,15 +42,17 @@ python scripts/download_assets.py --root /data/rolemas
 ```bash
 source /data/rolemas/paths.sh
 export DEEPSEEK_KEY_FILE=...
-nohup bash scripts/run_main.sh 0 > main.log 2>&1 &         # 0 是卡号；有第二张 80 GB 的卡就写 0,1
+nohup bash scripts/run_main.sh > main.log 2>&1 &           # 默认用这台机器上的全部显卡；只用一部分就写 0,1,2,3,4,5,6,7
 ```
 
 它先训练我们的团队，再在 GAIA 和 BrowseComp 上评测三个团队并打印主表，除此之外不跑任何别的东西。中途断了就再跑同一条命令，做完的部分会跳过，训练从最近的存档接着跑。
 
-- **只有训练机没有网**：先 `TRAIN_ONLY=1 bash scripts/run_main.sh 0`，再到能联网的机器上跑评测（第三节）。
-- **一张卡还是两张卡**：写 `0` 时，30B 的 Planner 和 Worker、Aggregator 轮流用这张卡，没轮到的待在内存里，每轮搬一次。写 `0,1` 时，Planner 单独占 1 号卡，省掉来回搬的时间。每张卡都要 80 GB；生成时显存不够会自动调小批量再继续，不会中断。
-- **换种子**：`SEED=2 bash scripts/run_main.sh 0`。
-- **先跑两个 baseline**：它们不用训练，可以现在就跑，`bash scripts/run_baselines.sh 0`，说明见 [BASELINES.md](BASELINES.md)。结果放在同一个目录，主脚本会跳过它们。
+- **只有训练机没有网**：先 `TRAIN_ONLY=1 bash scripts/run_main.sh`，再到能联网的机器上跑评测（第三节）。
+- **多卡怎么用**：每张卡一个进程，约八分之一的卡放 Planner，其余的放 Worker 和 Aggregator，生成和算 credit 时分头做；更新时所有卡一起训练，权重和优化器状态切开放。评测时题目分给所有卡，30B 的团队每两张卡一个程序。
+- **多台机器**：代码、模型、数据和 `RUNS` 放在共享目录，在每台机器上同时运行同一条命令，前面加上 `NODES=2 NODE_RANK=0`（第二台写 1）和 `MASTER_ADDR=<第一台的主机名>`。训练完只有第一台接着做评测。
+- **不到 6 张卡**：30B 放不下全参数训练，脚本会自动改用 LoRA 训练 Planner，最多用两张卡。这和论文的设置不同，不要用来出主表。
+- **换种子**：`SEED=2 bash scripts/run_main.sh`。
+- **先跑两个 baseline**：它们不用训练，可以现在就跑，`bash scripts/run_baselines.sh`，说明见 [BASELINES.md](BASELINES.md)。结果放在同一个目录，主脚本会跳过它们。
 
 **5. 请先看训练的第一步**。`runs/rolemas_s1.out` 在第一次更新后会打印类似下面的几行，请发回来：
 
@@ -63,7 +65,7 @@ nohup bash scripts/run_main.sh 0 > main.log 2>&1 &         # 0 是卡号；有�
 
 如果大多数轨迹都跑满 20 轮，或者预计时间太长，先停下来告诉我们。开销大致和平均轮数成正比，最直接的调法是 `EXTRA="--set rounds=8"`。
 
-**评测的搜索费用**：每题最多 20 轮 × 4 个 Worker × 19 次 = 1,520 次请求，实际次数取决于 Planner 几轮停、Worker 搜几次，见每次评测 `result.json` 里的 `tool_calls_per_question`。DeepSeek 搜索每千次 0.75 美元，网页正文随结果返回，打开网页一般不再收费。评测每做完 64 题会打印一次实际请求数，可以据此估算总费用。搜索结果按请求缓存在 `$CACHE`，三个团队共用，重跑不会再发请求。想换成 Tavily 就设 `SEARCH=tavily` 和 `TAVILY_API_KEY`，但要比较的团队必须都用同一家。
+**评测的搜索费用**：每题最多 20 轮 × 4 个 Worker × 19 次 = 1,520 次请求，实际次数取决于 Planner 几轮停、Worker 搜几次，见每次评测 `result.json` 里的 `tool_calls_per_question`。DeepSeek 搜索每千次 0.75 美元，网页正文随结果返回，打开网页一般不再收费。评测每做完一批题会打印一次实际请求数，可以据此估算总费用。搜索结果按请求缓存在 `$CACHE`，三个团队共用，重跑不会再发请求。想换成 Tavily 就设 `SEARCH=tavily` 和 `TAVILY_API_KEY`，但要比较的团队必须都用同一家。
 
 ### 下载的内容
 
@@ -133,7 +135,7 @@ nohup bash scripts/run_main.sh 0 > main.log 2>&1 &         # 0 是卡号；有�
 ### 单测和冒烟测试（可选，主实验不需要）
 
 ```bash
-python -m unittest discover -s tests -t .          # 115 个单测，十几秒，不下载东西
+python -m unittest discover -s tests -t .          # 117 个单测，约半分钟，不下载东西
 bash scripts/smoke.sh 0
 ```
 
@@ -147,25 +149,25 @@ bash scripts/smoke.sh 0
 ### 训练
 
 ```bash
-bash scripts/run_train.sh 0 "1 2 3" &          # 0 号卡，种子 1、2、3 依次跑；0,1 表示 Planner 单独用 1 号卡
+bash scripts/run_train.sh all "1 2 3" &        # 全部显卡，种子 1、2、3 依次跑；也可以写 0,1,2,3,4,5,6,7
 ```
 
-等价的单条命令：
+等价的单条命令（16 张卡）：
 
 ```bash
-python -m rolemas.train --planner-model $SWARM --worker-model $MODEL --out runs/rolemas_s1 --seed 1 \
-    --train-kind bcp --train-data $BCP --search bm25 --index $INDEX --offload --take-turns
+torchrun --standalone --nproc_per_node 16 -m rolemas.train --planner-model $SWARM --worker-model $MODEL --out runs/rolemas_s1 --seed 1 \
+    --train-kind bcp --train-data $BCP --search bm25 --index $INDEX --offload
 ```
 
 Aggregator 默认用 `--worker-model` 那份权重另外加载一份，要换就加 `--aggregator-model`。
 
 - 默认每条曲线 90 次更新，每次 8 题，每题 4 条根轨迹，每条最多分叉一次、最多 20 轮。
-- **Planner 用 LoRA**（rank 16，lr 1e-5）：30B 全参数训练连梯度和优化器状态约要 480 GB 显存，一两张卡放不下。原来的权重不动，只训练注意力层和每个专家旁边的小矩阵，约 1.2 亿个参数。小矩阵不合并进权重，因为 bf16 的精度会把这么小的改动抹掉；评测时照样单独加载。
-- **Worker 全参数训练**，lr 1e-6。`--offload` 把它的 fp32 主权重和 AdamW 状态放在 CPU。
-- **按参数量估算的资源（没有实测）**：显存，Planner 权重 61 GB，加上 KV cache 约 10 GB，或训练时的激活约 5 到 15 GB；Worker 和 Aggregator 权重 16 GB，加上最多约 30 GB 的 KV cache。内存，Worker 的主权重和优化器约 48 GB，续跑读存档时再多约 48 GB，只用一张卡时轮流上卡的权重另占约 77 GB。存档约 57 GB，写新存档时新旧并存。不需要续跑就加 `--set save_every=0`。
+- **Planner 和 Worker 都训练全部参数**，lr 1e-6。fp32 主权重和 AdamW 状态按层切开，每个进程保管一份，放在内存里；更新时一层一层地拼到显卡上算。
+- **存档**可以换卡数续跑，例如 16 张卡存的档用 8 张卡接着跑。
+- **按参数量估算的资源（没有实测）**：显存，放 Planner 的卡 61 GB 权重加约 10 GB 的 KV cache，放 Worker 的卡 16 GB 权重加最多约 30 GB 的 KV cache；更新 Planner 时每张卡约 180 GB 除以卡数，再加 16 GB 和约 20 GB 的激活。内存，两个模型的主权重和优化器合计约 420 GB，每个进程另加几 GB 的 BM25 索引。
 - 断了重跑同一条命令：每 10 次更新存一次完整状态（两个模型、优化器、β 的历史、分桶校准），从存档续跑。某个模型出现非有限的损失或梯度时只跳过它这一次更新；连续三次更新都有这种情况就停止并写 `stopped.json`。
 - 训练用 BrowseComp-Plus 的 747 道训练题和本地 BM25。83 道测试题每 30 次更新用规则判分看一次（`dev.jsonl`），只是监控，不用来挑 checkpoint。
-- 消融：`NAME=two_rounds EXTRA="--config configs/ablations/two_rounds.json" bash scripts/run_train.sh 1 "1 2 3"`，配置见第五节。
+- 消融：`NAME=two_rounds EXTRA="--config configs/ablations/two_rounds.json" bash scripts/run_train.sh all "1 2 3"`，配置见第五节。
 
 每条曲线的输出在 `runs/<name>_s<seed>/`：`config.json`、`log.jsonl`（每次更新的最终成绩和第一轮成绩、轮数和结束原因、β、分桶校准、报告的核查结果、读数和实际贡献的相关、预期和实际单读分的相关、Worker 的步数和对话长度、token 和耗时）、`dev.jsonl`、`samples.jsonl`（每 5 次更新存一条根轨迹，分叉过的存两条，含每一步的读数和 credit）、`final_model/planner`（只有 LoRA 的小矩阵，约 0.5 GB，用的时候配上原版 SearchSwarm）和 `final_model/worker`（完整模型）。
 
@@ -190,7 +192,7 @@ export DEEPSEEK_KEY_FILE=...                            # 或者直接 export DE
 
 # BrowseComp 的 300 题已经固定在 data/browsecomp_eval300_seed2027.json 里，不用再抽
 
-bash scripts/run_eval.sh 0        # 或者 0,1；3 个系统 × 2 个基准 ×（按计划执行 + 不拆解对照），最后打印主表
+bash scripts/run_eval.sh          # 全部显卡；3 个系统 × 2 个基准 ×（按计划执行 + 不拆解对照），最后打印主表
 ```
 
 单条命令的写法见 `python -m rolemas.evaluate -h`。几点说明：
@@ -239,9 +241,9 @@ bash scripts/run_eval.sh 0        # 或者 0,1；3 个系统 × 2 个基准 ×�
 | 判定漂移的门槛 | `drift_z`、`drift_min_count` | 均值超过 3 个标准误，且桶内至少 48 条子任务 |
 | 漂移时 β 的缩小系数 | `beta_shrink` | 0.5 |
 | λ、w 的热身 | `warmup_updates` | 8 次更新 |
-| 更新次数、学习率（Worker；Planner）、梯度裁剪 | `updates`、`lr`、`planner_lr`、`max_grad_norm` | 90、1e-6；1e-5、1.0 |
-| Planner 的 LoRA：rank、alpha | `lora_rank`、`lora_alpha` | 16（每个专家 2，即除以每个 token 用到的 8 个专家）、32 |
-| 初始模型 | `--planner-model`、`--worker-model` | Planner：SearchSwarm-30B-A3B，LoRA；Worker：Qwen3-4B-Instruct-2507，全部参数 |
+| 更新次数、学习率、梯度裁剪 | `updates`、`lr`、`max_grad_norm` | 90、1e-6、1.0 |
+| 只在不到 6 张卡时：Planner 的 LoRA 的 rank、alpha、学习率 | `lora_rank`、`lora_alpha`、`planner_lr` | 16（每个专家 2，即除以每个 token 用到的 8 个专家）、32、1e-5 |
+| 初始模型 | `--planner-model`、`--worker-model` | Planner：SearchSwarm-30B-A3B；Worker：Qwen3-4B-Instruct-2507；都训练全部参数 |
 | Aggregator | `--aggregator-model` | Qwen3-4B-Instruct-2507，冻结，greedy |
 | 生成时 KV cache 的大小（Worker 和 Aggregator；Planner）；训练时一个 micro-batch 的大小 | `gen_tokens`、`planner_gen_tokens`、`train_tokens` | 200,000；100,000；16,384 token（只影响显存和速度） |
 | 训练数据 | — | BrowseComp-Plus 训练集 747 题，本地 BM25（语料 100,195 篇） |
@@ -300,12 +302,14 @@ rolemas/
   policy.py       模型：前向打分、读数、裁剪目标的更新（torch）
   decoding.py     多轮生成和 KV cache（torch）
   experts.py      让 30B 的 MoE 层在逐 token 生成时快一些（torch）
-  lora.py         Planner 的 LoRA（torch）
+  crew.py         多卡：把生成、打分、读数分给各个进程，再交换结果
+  shards.py       多卡：全参数训练，权重、梯度和优化器状态切开放在所有卡上（torch）
+  lora.py         不到 6 张卡时 Planner 的 LoRA（torch）
   train.py        训练入口        evaluate.py  评测入口
   tools.py        联网搜索 / 本地 BM25         data.py  数据集      judge.py  判分
   config.py       全部超参          runtime.py、policy_batches.py、stats.py  小工具
 configs/          default.json 和消融配置
 scripts/          run_main.sh（主实验一条命令）、run_baselines.sh（只跑两个 baseline）、download_assets.py、smoke.sh、run_train.sh、
                   run_eval.sh、collect_results.py、prepare_browsecomp.py
-tests/            CPU 单测（115 个，其中 26 个需要 torch）
+tests/            CPU 单测（117 个，其中 28 个需要 torch）
 ```

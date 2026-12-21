@@ -3,7 +3,7 @@
 The library sends the tokens of a layer to its 128 experts one expert after the other. In 48 layers these are about 6,000 separate
 steps per forward pass, and while plans are being written every pass has just one token per conversation. Here the weights of the
 experts are stacked, and all experts work at once as long as there are few tokens. Same result (tests/test_policy_torch.py).
-The stacked weights are never trained themselves; lora.py adds small matrices next to them.
+The stacked weights are trained themselves on many GPUs (shards.py); with LoRA they stay as they are (lora.py).
 """
 from __future__ import annotations
 
@@ -25,9 +25,10 @@ class Experts(torch.nn.Module):
             setattr(self, name, torch.nn.Parameter(stacked, requires_grad=False))
 
     def _project(self, name, x, which):
-        out = x @ getattr(self, name)[which]
+        whole = isinstance(which, slice)
+        out = x @ (getattr(self, name) if whole else self._apart[name][which])
         if self.scale:
-            a, b = (getattr(self, name + end)[which].to(x.dtype) for end in ("_A", "_B"))
+            a, b = ((getattr(self, name + end) if whole else self._apart[name + end][which]).to(x.dtype) for end in ("_A", "_B"))
             out = out + (x @ a) @ b * self.scale
         return out
 
@@ -50,9 +51,12 @@ class Experts(torch.nn.Module):
             rows[expert, place] = x[token]
             out.index_add_(0, token, self._work(rows, slice(None))[expert, place] * share)
         else:
+            # taken apart once: picking single experts from the stack would cost a gradient of the size of the stack for each
+            self._apart = {name: p.unbind(0) for name, p in self._parameters.items()}
             for e, (a, n) in enumerate(zip(begin.tolist(), count.tolist())):
                 if n:
                     out.index_add_(0, token[a:a + n], self._work(x[token[a:a + n]], e) * share[a:a + n])
+            self._apart = {}
         return out.reshape(hidden.shape)
 
 

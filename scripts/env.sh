@@ -21,10 +21,17 @@ fi
 if [ -z "${DEEPSEEK_API_KEY:-}" ] && [ -n "${DEEPSEEK_KEY_FILE:-}" ] && [ -s "$DEEPSEEK_KEY_FILE" ]; then
   export DEEPSEEK_API_KEY=$(cat "$DEEPSEEK_KEY_FILE")
 fi
-# Where the 30B Planner works. "0": it takes turns with the Workers and the Aggregator on GPU 0, the ones that wait are in CPU memory.
-# "0,1": it has GPU 1 for itself, which saves the moving. Each GPU needs 80 GB.
+# Which GPUs: a list like 0,1,2,3, or nothing for all GPUs of the machine. GPUS: the list, COUNT: how many.
+gpus() {
+  GPUS=${1:-${CUDA_VISIBLE_DEVICES:-}}
+  GPUS=$(echo "$GPUS" | tr -s ' ,' ',')
+  [ -n "$GPUS" ] || GPUS=$(nvidia-smi --query-gpu=index --format=csv,noheader 2> /dev/null | tr -d ' ' | paste -sd, -)
+  GPUS=${GPUS:-0}
+  COUNT=$(echo "$GPUS" | tr ',' '\n' | grep -c .)
+}
+# Where the 30B Planner works in one program. One GPU: it takes turns with the Workers and the Aggregator, the ones that wait are in
+# CPU memory. Two: it has the second one for itself. Each GPU needs 80 GB.
 place() {
-  GPUS=$1
   case $1 in *,*) PLACE="--planner-device cuda:1" ;; *) PLACE="--take-turns" ;; esac
   [ "${DEVICE:-cuda}" = cuda ] || PLACE="--take-turns"
 }

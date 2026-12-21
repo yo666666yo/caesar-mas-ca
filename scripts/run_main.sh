@@ -7,8 +7,9 @@
 #
 #   source /data/rolemas/paths.sh
 #   export DEEPSEEK_KEY_FILE=...                              # or DEEPSEEK_API_KEY: web search and grading in the evaluation
-#   nohup bash scripts/run_main.sh 0 > main.log 2>&1 &        # one GPU with 80 GB; "0,1": the 30B Planner has GPU 1 for itself, faster
+#   nohup bash scripts/run_main.sh > main.log 2>&1 &          # all GPUs of the machine; or a list like 0,1,2,3,4,5,6,7
 #
+# Several machines: see scripts/run_train.sh. Only the first one goes on with the evaluation.
 # Optional: SEED (default 1), TRAIN_ONLY=1 (stop after 1, no key needed), EXTRA (settings for all parts, for example
 # EXTRA="--set rounds=8").
 set -eu
@@ -19,7 +20,7 @@ TRAIN_ONLY=${TRAIN_ONLY:-}
 [ -n "$TRAIN_ONLY" ] || need GAIA BC_CSV CACHE DEEPSEEK_API_KEY
 [ -e "$SWARM/config.json" ] || { echo "$SWARM is not there; download it (61 GB) with
   python scripts/download_assets.py --root <root> --only swarm" >&2; exit 1; }
-GPU=${1:-0}
+GPU=${*:-}
 SEED=${SEED:-1}
 export EXTRA=${EXTRA:-}
 RUN=$RUNS/rolemas_s$SEED
@@ -30,7 +31,7 @@ say() { echo "[$(date '+%F %T')] $*"; }
 say "training, log in $RUN.out"
 bash "$HERE/run_train.sh" "$GPU" "$SEED"
 [ -e "$RUN/done.json" ] || { say "the training did not finish; the end of $RUN.out:"; tail -n 30 "$RUN.out"; exit 1; }
-[ -n "$TRAIN_ONLY" ] && exit 0
+{ [ -n "$TRAIN_ONLY" ] || [ "${NODE_RANK:-0}" != 0 ]; } && exit 0
 
 say "evaluation, results in $RESULTS"
 OURS=$RUN/final_model MODES=${MODES:-decompose} bash "$HERE/run_eval.sh" "$GPU"

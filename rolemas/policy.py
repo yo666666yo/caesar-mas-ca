@@ -21,6 +21,8 @@ Two ways of training. All parameters (the Workers, 4B): the bf16 model lives on 
 and the AdamW moments live in (pinned) CPU memory, and the optimiser step runs there. LoRA (the Planner, 30B; lora_rank > 0): the
 bf16 weights stay as they are, the small fp32 matrices of lora.py are trained on the GPU, and only they are saved.
 
+On many GPUs (crew): all parameters of both models are trained, and every process keeps a part of them (shards.py).
+
 Models that do not fit on one GPU together take turns on it (Turns): the weights of the others wait in CPU memory.
 """
 from __future__ import annotations
@@ -29,7 +31,7 @@ import functools
 import glob
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from unittest.mock import patch
 
@@ -40,6 +42,7 @@ from . import decoding
 from .experts import stack_experts
 from .lora import add_lora
 from .policy_batches import budget_batches
+from .shards import Shards, skeleton
 from .sequences import Conversation, Sample, Template
 
 MASTER_FILE = "master_fp32.pt"
@@ -115,9 +118,10 @@ class Policy:
                  trainable: bool = True, readout_plus: str = "<|box_start|>", readout_minus: str = "<|box_end|>",
                  readout_scale: float = 1.0, temperature: float = 1.0, top_k: int = 20,
                  enable_thinking: bool = False, explicit_kv: bool = True, lora_rank: int = 0, lora_alpha: float = 32.0,
-                 base: str = "", on_cpu: bool = False):
+                 base: str = "", on_cpu: bool = False, crew=None, holder: bool = True):
         """model_path: a model, or a directory that save() wrote for a model trained with LoRA; that holds the small matrices and the
-        place of the released model, which `base` overrides. on_cpu: load the weights into CPU memory; Turns moves them."""
+        place of the released model, which `base` overrides. on_cpu: load the weights into CPU memory; Turns moves them.
+        crew: the processes that share the work and the training (crew.py); holder: this one writes and scores with the model."""
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         torch.manual_seed(seed)
@@ -132,11 +136,17 @@ class Policy:
         if self.tok.pad_token is None:
             self.tok.pad_token = self.tok.eos_token
         dtype = torch.bfloat16 if str(device).startswith("cuda") else torch.float32
+        self.crew, self.shards = crew, None
+        if crew:
+            assert not lora_rank, "on many GPUs all parameters are trained"
+            on_cpu = True
         try:
-            self.model = AutoModelForCausalLM.from_pretrained(weights, dtype=dtype)
+            self.model = skeleton(weights) if crew else AutoModelForCausalLM.from_pretrained(weights, dtype=dtype)
         except TypeError:       # transformers older than 4.56 names the argument torch_dtype
             self.model = AutoModelForCausalLM.from_pretrained(weights, torch_dtype=dtype)
-        if lora_rank or not trainable:
+        if crew:
+            self.shards = Shards(self.model, weights, crew, dtype, trainable, holder)
+        elif lora_rank or not trainable:
             stack_experts(self.model)
         self.lora = add_lora(self.model, lora_rank, lora_alpha) if lora_rank else {}
         if not on_cpu:
@@ -170,7 +180,9 @@ class Policy:
         if saved:
             self._load_lora(model_path)
         if trainable:
-            if self.lora:
+            if self.shards:
+                self.master = self.shards.master
+            elif self.lora:
                 self.master = self.params
             else:
                 where = "cpu" if offload else device
@@ -184,6 +196,10 @@ class Policy:
             self.model.eval()
         self.turns: Optional[Turns] = None
         self.changed = False                            # weights that were trained since they arrived on the GPU
+
+    def ready(self) -> None:
+        """With a crew: all processes call this before the model writes or scores."""
+        self.shards.ready()
 
     # ---- taking turns on one GPU --------------------------------------------------------------------------------
     def park(self, turns: Turns) -> None:
@@ -492,6 +508,10 @@ class Policy:
         ratios of exactly 0 without a gradient.
         """
         assert self.trainable, "this Policy was loaded for inference only"
+        with self.shards.updating() if self.shards else nullcontext():
+            return self._update(samples, clip_eps, epochs, value_coef, max_grad_norm, max_seq_tokens)
+
+    def _update(self, samples, clip_eps, epochs, value_coef, max_grad_norm, max_seq_tokens) -> Dict[str, float]:
         kept, skipped = [], 0
         for s in samples:
             replies = [r for r in s.replies if abs(r[2]) > 1e-8]
@@ -503,6 +523,11 @@ class Policy:
         n_pi, n_v = max(1, sum(len(s.replies) for s in samples)), max(1, count_v)       # a credit of exactly 0 (DONE) counts, too
         n_tokens = [sum(e - a for a, e, _ in s.replies) for s in kept]
         batches = self._batches(kept, self.train_tokens, rows=n_tokens)
+        everything = batches
+        if self.crew:           # every process takes some of the batches, and all of them equally many: the layers are opened together
+            dealt = self.crew.deal([len(c) * max(kept[i].size for i in c) for c in batches], range(self.crew.size))
+            batches = [batches[j] for j in dealt[self.crew.rank]]
+            batches += [[]] * (max(len(d) for d in dealt.values()) - len(batches))
         old: Dict[int, torch.Tensor] = {}           # per micro-batch: log-probabilities before the update
         supports: Dict[int, List] = {}              # per micro-batch: the top-k sets the tokens were drawn from
         support_added = 0
@@ -515,8 +540,10 @@ class Policy:
             loss_pi_sum = loss_v_sum = 0.0
             clipped = 0
             kl = 0.0
+            finite = True
             for j, chunk in enumerate(batches):
-                ids, mask, position, columns = self._pack([kept[i] for i in chunk])
+                # an empty batch: a pass that only keeps in step with the other processes
+                ids, mask, position, columns = self._pack([kept[i] for i in chunk] or [Sample("", [self.tok.pad_token_id])])
                 hidden = self._hidden(ids, mask, position)
                 rows, cols, targets, adv, inv_len, vrows, vcols, vtargets = [], [], [], [], [], [], [], []
                 for b, i in enumerate(chunk):
@@ -553,23 +580,38 @@ class Policy:
                     loss_v = value_coef * ((v - target) ** 2).sum() / n_v
                     loss = loss + loss_v
                     loss_v_sum += float(loss_v.detach())
+                if self.shards:
+                    loss = loss + 0.0 * hidden.float().sum()        # every layer gets a gradient in every process
                 if not torch.isfinite(loss):
-                    raise FloatingPointError("non-finite loss")
-                if loss.requires_grad:
+                    finite = False                  # the others do not know yet
+                    if not self.crew:
+                        raise FloatingPointError("non-finite loss")
+                if self.shards:
+                    with explicit_kv_sdpa(self.explicit_kv):
+                        self.shards.run_backward(loss)
+                elif loss.requires_grad:
                     # gradient checkpointing re-runs the forward pass inside backward(): it must take the same path
                     with explicit_kv_sdpa(self.explicit_kv):
                         loss.backward()
                 del hidden, loss, mask
-            stats["grad_norm"] = self._step(max_grad_norm)
+            if self.crew:
+                bad, loss_pi_sum, loss_v_sum, clipped, kl = self.crew.total([not finite, loss_pi_sum, loss_v_sum, clipped, kl])
+                if bad:
+                    raise FloatingPointError("non-finite loss")
+            stats["grad_norm"] = self._step(max_grad_norm) if batches else 0.0
             stats["loss_pi"], stats["loss_v"] = loss_pi_sum, loss_v_sum
             stats["clip_frac"] = clipped / max(1, sum(n_tokens))
             stats["approx_kl"] = kl / max(1, sum(n_tokens))
+        if self.crew:
+            support_added = int(self.crew.total([support_added])[0])
         stats.update({"policy_steps": count_pi, "value_rows": count_v, "skipped": skipped, "epochs": epochs,
                       "sequences": len(kept), "policy_tokens": sum(n_tokens), "support_added": support_added,
-                      "forward_tokens": sum(len(c) * max(kept[i].size for i in c) for c in batches)})
+                      "forward_tokens": sum(len(c) * max(kept[i].size for i in c) for c in everything)})
         return stats
 
     def _step(self, max_grad_norm: float) -> float:
+        if self.shards:
+            return self.shards.step(self.opt, max_grad_norm)
         if not self.lora:
             for p, m in zip(self.params, self.master):
                 m.grad = None if p.grad is None else p.grad.detach().to(m.device, torch.float32, non_blocking=True)
@@ -594,6 +636,14 @@ class Policy:
     def save(self, path: str, with_master: bool = False) -> str:
         """The whole model, or with LoRA only the small matrices and where the released model is."""
         os.makedirs(path, exist_ok=True)
+        if self.shards:                 # all processes together; the state holds no second copy of the model
+            if with_master:
+                self.shards.save_state(path, self.opt)
+            else:
+                self.shards.save_model(path)
+                if self.crew.first:
+                    self.tok.save_pretrained(path)
+            return path
         self.tok.save_pretrained(path)
         if self.lora:
             from safetensors.torch import save_file
@@ -619,6 +669,8 @@ class Policy:
 
     def load(self, path: str) -> None:
         """Restore a state written by save(); with the master file the optimiser state is restored too."""
+        if self.shards:
+            return self.shards.load_state(path, self.opt)
         if self.lora:
             self._load_lora(path)
         else:

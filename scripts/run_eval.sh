@@ -7,11 +7,12 @@
 # Two more teams replace one role at a time (role table):
 #   ours_planner    Planner $OURS/planner   Workers $MODEL
 #   ours_worker     Planner $SWARM          Workers $OURS/worker
-# Every Planner writes its plans directly, without thinking, as in our training. The 30B Planner needs a GPU with 80 GB. With one GPU
-# it waits in CPU memory while the Workers are working; with two it has the second one for itself.
+# Every Planner writes its plans directly, without thinking, as in our training.
+# All GPUs are used: the questions are divided among several programs, one per GPU, or one per pair of GPUs when the 30B Planner takes
+# part (80 GB each). With a single GPU it waits in CPU memory while the Workers are working.
 #   MODEL=<Qwen3-4B-Instruct-2507> SWARM=<SearchSwarm-30B-A3B> OURS=<runs/rolemas_s1/final_model> \
 #   GAIA=<metadata.parquet> BC_CSV=<browse_comp_test_set.csv> BCP=<browsecomp-plus dir> CACHE=<shared cache dir> \
-#   bash scripts/run_eval.sh <gpu>[,<second gpu>]
+#   bash scripts/run_eval.sh [<gpus>, like 0,1,2,3; default: all GPUs of the machine]
 # Key: DEEPSEEK_API_KEY in the environment (or DEEPSEEK_KEY_FILE, see scripts/env.sh), for the web search and for grading.
 # Optional: SYSTEMS (default "qwen3 swarm ours"), BENCHES (default "gaia browsecomp"),
 #           MODES (default "decompose control"), EXTRA (more arguments, e.g. "--config configs/ablations/single_round.json").
@@ -26,13 +27,13 @@ BENCHES=${BENCHES:-"gaia browsecomp"}
 MODES=${MODES:-"decompose control"}
 EXTRA=${EXTRA:-}
 DEVICE=${DEVICE:-cuda}
-place "${1:-0}"
+gpus "${1:-}"
 mkdir -p "$RESULTS" "$CACHE"
 cd "$ROOT" || exit 1
 trained() {                                             # a finished run has one directory per role
   need OURS
   need SWARM
-  [ -e "$OURS/planner/lora.json" ] && [ -e "$OURS/worker/config.json" ] || {
+  { [ -e "$OURS/planner/lora.json" ] || [ -e "$OURS/planner/config.json" ]; } && [ -e "$OURS/worker/config.json" ] || {
     echo "$OURS does not hold a trained Planner and trained Workers; OURS must be <run>/final_model" >&2; exit 1; }
 }
 for bench in $BENCHES; do
@@ -42,23 +43,51 @@ for bench in $BENCHES; do
     *) echo "unknown bench $bench" >&2; exit 1 ;;
   esac
   for system in $SYSTEMS; do
-    flags="$PLACE"
+    flags=""; each=2                                    # GPUs per program
     case $system in
-      qwen3)          planner=$MODEL; worker=$MODEL; flags="" ;;
+      qwen3)          planner=$MODEL; worker=$MODEL; each=1 ;;
       swarm)          need SWARM; planner=$SWARM; worker=$MODEL ;;
-      ours)           trained; planner=$OURS/planner; worker=$OURS/worker; flags="$PLACE --planner-base $SWARM" ;;
-      ours_planner)   trained; planner=$OURS/planner; worker=$MODEL; flags="$PLACE --planner-base $SWARM" ;;
+      ours)           trained; planner=$OURS/planner; worker=$OURS/worker ;;
+      ours_planner)   trained; planner=$OURS/planner; worker=$MODEL ;;
       ours_worker)    trained; need SWARM; planner=$SWARM; worker=$OURS/worker ;;
       *) echo "unknown system $system" >&2; exit 1 ;;
     esac
+    [ ! -e "$planner/lora.json" ] || flags="--planner-base $SWARM"
+    [ "$COUNT" -ge "$each" ] || each=1
+    slots=$(echo "$GPUS" | tr ',' '\n' | paste -d, $(yes - | head -n $each) | awk -F, -v n=$each 'NF == n && $n != ""')
+    programs=$(echo "$slots" | wc -l)
     for mode in $MODES; do
       out="$RESULTS/${bench}_${system}_${mode}"
       [ -e "$out/result.json" ] && continue
       echo "[$(date -u +%FT%TZ)] $bench $system $mode"
-      CUDA_VISIBLE_DEVICES=$GPUS $PY -m rolemas.evaluate $data --planner-model "$planner" --worker-model "$worker" \
-        --aggregator-model "$MODEL" --mode "$mode" --search "$SEARCH" --cache "$CACHE" --judge deepseek --out "$out" --device "$DEVICE" $flags $EXTRA \
-        >> "$out.out" 2>&1
-      status=$?
+      evaluate() {                                      # <gpus> <log> <more arguments>
+        local gpus=$1 log=$2 turns=""; shift 2
+        [ "$system" = qwen3 ] || { place "$gpus"; turns=$PLACE; }
+        CUDA_VISIBLE_DEVICES=$gpus $PY -m rolemas.evaluate $data --planner-model "$planner" --worker-model "$worker" \
+          --aggregator-model "$MODEL" --mode "$mode" --search "$SEARCH" --cache "$CACHE" --judge deepseek --out "$out" --device "$DEVICE" \
+          $turns $flags "$@" $EXTRA >> "$log" 2>&1
+      }
+      if [ "$programs" -le 1 ]; then
+        evaluate "$slots" "$out.out"
+        status=$?
+      else                                              # small batches, taken one by one by whichever program is free
+        rm -f "$out"/parts/*.claim
+        running=""; status=0; n=0
+        for slot in $slots; do
+          evaluate "$slot" "$out.$n.out" --share --batch 8 & running="$running $!"
+          n=$((n + 1))
+        done
+        for p in $running; do
+          wait "$p"; s=$?
+          [ $s = 0 ] || [ $status = 75 ] || status=$s
+        done
+        if [ $status = 0 ]; then
+          evaluate "" "$out.out" --collect --batch 8
+          status=$?
+        else
+          tail -n 3 "$out".[0-9]*.out > "$out.out"
+        fi
+      fi
       [ $status = 0 ] || { echo "FAILED: $out.out ends with"; tail -n 3 "$out.out"; } >&2
       [ $status != 75 ] || exit 75                      # a web service refuses or the limit of requests is reached
     done

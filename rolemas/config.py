@@ -38,7 +38,7 @@ class Config:
     updates: int = 90
     # ---- optimisation ----------------------------------------------------------------------------------------
     lr: float = 1e-6               # of the Workers, all parameters
-    planner_lr: float = 1e-5       # of the Planner, LoRA
+    planner_lr: float = 1e-5       # of the Planner with LoRA (fewer than 6 GPUs); otherwise lr
     lora_rank: int = 16            # of the Planner's small matrices; in mixture-of-experts layers divided by the 8 experts of a token.
                                    # 0: train all parameters of the Planner, too (only for a small Planner)
     lora_alpha: float = 32.0
