@@ -11,8 +11,8 @@
 **现状**
 
 - 没有跑过任何实验，仓库里没有任何结果数字。
-- 单测共 102 个，含依赖 torch 的 22 个，全部通过。
-- 完整流程（训练、断点续跑、评测、冒烟脚本）只在 CPU 上用随机初始化的小模型跑通过。**没有在 GPU 上、也没有用真正的 4B 权重跑过**，显存和耗时都没有实测，Tavily 和 DeepSeek 的真实请求也没有发过。所以下面的脚本会先跑单测和冒烟测试，出错请把报错发回来。
+- 单测共 112 个，含依赖 torch 的 23 个，全部通过。
+- 完整流程（训练、断点续跑、评测、冒烟脚本）只在 CPU 上用随机初始化的小模型跑通过。**没有在 GPU 上、也没有用真正的 4B 权重跑过**，显存和耗时都没有实测，DeepSeek 的搜索和判分只确认过接口在、错的 key 会被拒绝，没有用真的 key 搜过。所以下面的脚本会先跑单测和冒烟测试，出错请把报错发回来。
 - **之前拉过代码的请先 `git pull`**。2026-12-21 起包名是 `rolemas`，团队从最多 2 轮放开到 20 轮，Worker 从最多 5 步放开到 20 步，两种 credit 的算法也跟着改过。用更早的 commit 训练出来的结果和现在的论文对不上，也不能从它的存档续跑。以前下载的权重、数据和 BM25 索引都还能用，只多一个 61 GB 的模型（见第 2 步）。
 
 ## 一、跑主实验
@@ -35,13 +35,13 @@ python scripts/download_assets.py --root /data/rolemas
 
 以前下载过的，用原来的目录再跑一遍 `python scripts/download_assets.py --root <原来的目录> --only swarm`，只补这一个模型，并更新 `paths.sh`。
 
-**3. 填 key**：评测要用 Tavily（联网搜索）和 DeepSeek（判分），训练不需要。可以直接 `export TAVILY_API_KEY`、`DEEPSEEK_API_KEY`，也可以把 key 放进权限 600 的文件，像下面这样只给路径。
+**3. 填 key**：评测只要一个 DeepSeek key，联网搜索和判分都用它，训练不需要。可以直接 `export DEEPSEEK_API_KEY`，也可以把 key 放进权限 600 的文件，像下面这样只给路径。
 
 **4. 一条命令跑完**
 
 ```bash
 source /data/rolemas/paths.sh
-export TAVILY_KEY_FILE=... DEEPSEEK_KEY_FILE=...
+export DEEPSEEK_KEY_FILE=...
 nohup bash scripts/run_main.sh 0 > main.log 2>&1 &         # 0 是卡号；有第二张卡就写 0 1
 ```
 
@@ -70,7 +70,7 @@ nohup bash scripts/run_main.sh 0 > main.log 2>&1 &         # 0 是卡号；有�
 
 如果大多数轨迹都跑满 20 轮，或者预计时间太长，先停下来告诉我们。开销大致和平均轮数成正比，最直接的调法是 `EXTRA="--set rounds=8"`。
 
-**评测的搜索费用**：每题最多 20 轮 × 4 个 Worker × 19 次 = 1,520 次 Tavily 请求，实际次数取决于 Planner 几轮停、Worker 搜几次，见每次评测 `result.json` 里的 `tool_calls_per_question`。**请先用一个团队跑 12 题估一下费用**：`RESULTS=$PWD/results_try EXTRA="--limit 12" SYSTEMS=qwen3 MODES=decompose bash scripts/run_eval.sh 0`。搜索结果按请求缓存在 `$CACHE`，三个团队共用，重跑不会再发请求。
+**评测的搜索费用**：每题最多 20 轮 × 4 个 Worker × 19 次 = 1,520 次请求，实际次数取决于 Planner 几轮停、Worker 搜几次，见每次评测 `result.json` 里的 `tool_calls_per_question`。DeepSeek 搜索每千次 0.75 美元，网页正文随结果返回，打开网页一般不再收费。**请先用一个团队跑 12 题估一下费用**：`RESULTS=$PWD/results_try EXTRA="--limit 12" SYSTEMS=qwen3 MODES=decompose bash scripts/run_eval.sh 0`。搜索结果按请求缓存在 `$CACHE`，三个团队共用，重跑不会再发请求。想换成 Tavily 就设 `SEARCH=tavily` 和 `TAVILY_API_KEY`，但要比较的团队必须都用同一家。
 
 ### 下载的内容
 
@@ -141,7 +141,7 @@ nohup bash scripts/run_main.sh 0 > main.log 2>&1 &         # 0 是卡号；有�
 ### 冒烟测试
 
 ```bash
-python -m unittest discover -s tests -t .          # 102 个单测，十几秒，不下载东西
+python -m unittest discover -s tests -t .          # 112 个单测，十几秒，不下载东西
 bash scripts/smoke.sh 0
 ```
 
@@ -200,7 +200,7 @@ Aggregator 默认用 `--worker-model` 那份权重另外加载一份，要换就
 ```bash
 source /data/rolemas/paths.sh
 export OURS=$PWD/runs/rolemas_s1/final_model
-export TAVILY_KEY_FILE=... DEEPSEEK_KEY_FILE=...        # 或者直接 export 两个 key
+export DEEPSEEK_KEY_FILE=...                            # 或者直接 export DEEPSEEK_API_KEY
 
 # BrowseComp 的 300 题已经固定在 data/browsecomp_eval300_seed2027.json 里，不用再抽
 
@@ -210,7 +210,7 @@ bash scripts/run_eval.sh 0        # 3 个系统 × 2 个基准 ×（按计划执
 单条命令的写法见 `python -m rolemas.evaluate -h`。几点说明：
 
 - **多轮带来多少**：如果强制在第 1、2、4、8 轮停下，团队当时的答案也会判分（`greedy_accuracy_after_round`），`greedy_rounds` 里有平均轮数、结束原因，以及从第 1 轮到最后由错改对、由对改错的题数。`collect_results.py` 会打印每个系统的这条曲线。
-- **GAIA**：validation 里没有附件的 127 题（Level 1/2/3 为 42/66/19），Tavily 联网搜索，分 Level 报告。主指标是 DeepSeek 判分，同时保留 GAIA 官方的 quasi-exact match（`greedy_accuracy_rule`）。
+- **GAIA**：validation 里没有附件的 127 题（Level 1/2/3 为 42/66/19），联网搜索，分 Level 报告。主指标是 DeepSeek 判分，同时保留 GAIA 官方的 quasi-exact match（`greedy_accuracy_rule`）。
 - **BrowseComp**：原版 1,266 题里随机取 300 题，种子 2027。BrowseComp-Plus 的 830 题全部来自 BrowseComp，所以先去掉 747 道训练题，再从剩下的 519 题里抽，去掉了多少题记在 JSON 的 `excluded_as_training_overlap` 里。抽取用 `sha256("<seed>:<行号>")` 排序，不依赖 Python 版本。JSON 里只有种子和官方 CSV 的行号，没有解密后的题目。判分用 BrowseComp 官方的 grader 模板，模型是 DeepSeek（默认 `deepseek-v4-pro`，`--judge-model` 可改）。
 - **WideSeek-R1-4b 不开思考**：三组 Planner 用同一段 prompt，都直接写计划，每轮生成上限都是 256 token，和训练时一致。审稿人可能会问原版 WideSeek 开思考会不会更好，想补这一行就跑 `SYSTEMS=wideseek_think MODES=decompose bash scripts/run_eval.sh 0`（每轮思考加计划最多 1024 token）。
 - **不拆解对照**（`--mode control`）：每一轮 Planner 照常写计划，只取它的行数 n，然后派 n 个 Worker 各自直接搜原题，步数上限相同；写 DONE 就不派。它只用于评估时的附加分析（论文附录），训练时不用。
@@ -261,7 +261,7 @@ bash scripts/run_eval.sh 0        # 3 个系统 × 2 个基准 ×（按计划执
 | GAIA 子集 | — | validation 无附件题，127 题，联网搜索 |
 | BrowseComp 子集 | `--n`、`--subset-seed` | 300 题，种子 2027，先排除训练题 |
 | 判分 | — | DeepSeek（`deepseek-v4-pro`），BrowseComp 官方 grader 模板 |
-| 搜索 | — | Tavily `search`（basic）和 `extract` |
+| 搜索（评测） | `--search` | DeepSeek 的 [Search 和 Fetch 接口](https://api-docs.deepseek.com/guides/search/)；每条结果显示网页里和 query 重合词最多的 120 词，和训练语料的显示方式一样 |
 
 这些值是按已有 baseline 的设置和常用值定的，没有调过。要改用 `--set key=value` 或 `--config`。
 
@@ -314,10 +314,10 @@ rolemas/
   decoding.py     多轮生成和 KV cache（torch）
   experts.py      让 30B 的 MoE 层在逐 token 生成时快一些（torch，只在比较 Planner 时用）
   train.py        训练入口        evaluate.py  评测入口
-  tools.py        Tavily 搜索 / 本地 BM25      data.py  数据集      judge.py  判分
+  tools.py        联网搜索 / 本地 BM25         data.py  数据集      judge.py  判分
   config.py       全部超参          runtime.py、policy_batches.py、stats.py  小工具
 configs/          default.json 和消融配置
 scripts/          run_main.sh（主实验一条命令）、run_baselines.sh（只跑两个 baseline）、download_assets.py、smoke.sh、planner_check.sh、run_train.sh、
                   run_eval.sh、compare_planners.py、collect_results.py、prepare_browsecomp.py
-tests/            CPU 单测（102 个，其中 22 个需要 torch）
+tests/            CPU 单测（112 个，其中 23 个需要 torch）
 ```

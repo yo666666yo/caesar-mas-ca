@@ -13,7 +13,7 @@
 | `browsecomp_qwen3_decompose` | BrowseComp，固定的 300 题 | Qwen3-4B-Instruct-2507 | Qwen3-4B-Instruct-2507 |
 | `browsecomp_wideseek_decompose` | BrowseComp，固定的 300 题 | WideSeek-R1-4b | Qwen3-4B-Instruct-2507 |
 
-全部是推理：Worker 用 Tavily 联网搜索，答案用 DeepSeek 判分。一个脚本依次跑完四次并打印结果表。
+全部是推理：Worker 通过 DeepSeek 的搜索接口联网搜索，答案由 DeepSeek 判分。一个脚本依次跑完四次并打印结果表。
 
 **只做这四次评测。** 不要训练，不要跑单测、冒烟测试（`smoke.sh`）、Planner 对比（`planner_check.sh`）或 `run_main.sh`，也不要先拿几道题试跑。
 
@@ -23,11 +23,10 @@
 
 - 能访问私有仓库 `yo666666yo/caesar-mas-ca` 的 GitHub 账号。
 - 一台能联网的 Linux 机器，一张 NVIDIA 显卡（80 GB 最省心，24 GB 也能跑，见第 4 步），约 30 GB 空闲磁盘，Python 3.10 或以上。
-- 一个 Tavily key，要有足够的额度，免费账号每月 1,000 次不够用。
-- 一个 DeepSeek key，账户里有余额。
+- 一个 DeepSeek key，账户里有余额，搜索和判分都用它。建议先充 100 美元，费用见第 4 节。
 - 一个已经在 [GAIA 页面](https://huggingface.co/datasets/gaia-benchmark/GAIA)上同意条款的 Hugging Face 账号。没有的话，第 2 步下载时加 `--gaia-source modelscope`。
 
-缺哪一样就先向人要，不要用别的模型、搜索服务或数据代替。两个 key 只放进环境变量，或者放进权限 600 的文件，不要写进代码、日志、命令行参数或提交里。
+缺哪一样就先向人要，不要用别的模型、搜索服务或数据代替。key 只放进环境变量，或者放进权限 600 的文件，不要写进代码、日志、命令行参数或提交里。
 
 ## 3. 步骤
 
@@ -53,7 +52,6 @@ python scripts/download_assets.py --root /data/rolemas --only base wideseek bcp 
 
 ```bash
 source /data/rolemas/paths.sh
-export TAVILY_API_KEY=...          # 或者 export TAVILY_KEY_FILE=<权限 600 的文件>
 export DEEPSEEK_API_KEY=...        # 或者 export DEEPSEEK_KEY_FILE=<权限 600 的文件>
 ```
 
@@ -76,9 +74,9 @@ nohup bash scripts/run_baselines.sh 0 > baselines.log 2>&1 &
 
 （上面的数字只是示意。）耗时和请求数事先没有实测过，看到第一行以后可以按题数估算总量。
 
-**费用。** 每题最多 20 轮、每轮 4 个 Worker、每个 Worker 19 次搜索或打开网页，也就是最多 1,520 次请求，实际多少取决于模型几轮停下。Tavily 每次搜索 1 个 credit，每成功打开 5 个网页 1 个 credit，按量付费每个 credit 0.008 美元。
+**费用。** 搜索按成功的次数收费，每千次 0.75 美元（[官网价目表](https://api-docs.deepseek.com/quick_start/pricing)，2026-12-21）；网页正文随搜索结果一起返回，打开网页一般不再收费。每题最多 20 轮、每轮 4 个 Worker、每个 Worker 19 次搜索或打开网页，也就是最多 1,520 次请求，实际多少取决于模型几轮停下。判分另外估计要几美元到二十几美元。
 
-**请求总数到 50,000 次时脚本会自己停下**，免得账单失控。这时把 `baselines.log` 的结尾和已经打印的 `[eval]` 行发给负责人，确认预算后用更大的上限接着跑，例如 `MAX_REQUESTS=150000 bash scripts/run_baselines.sh 0`；`MAX_REQUESTS=0` 表示不设上限。
+**请求总数到 100,000 次（约 75 美元）时脚本会自己停下**，免得账单失控。这时把 `baselines.log` 的结尾和已经打印的 `[eval]` 行发给负责人，确认预算后用更大的上限接着跑，例如 `MAX_REQUESTS=200000 bash scripts/run_baselines.sh 0`；`MAX_REQUESTS=0` 表示不设上限。
 
 ## 5. 停下来了怎么办
 
@@ -87,9 +85,9 @@ nohup bash scripts/run_baselines.sh 0 > baselines.log 2>&1 &
 | 看到的信息 | 怎么办 |
 |---|---|
 | `the limit of ... web requests is reached` | 见上面的「费用」 |
-| `Tavily: ... no credits left` 或 `pay-as-you-go limit` | 请人充值或提高额度，然后重跑 |
-| `Tavily: it does not accept the key` / `the judge ... wrong key` | 检查第 3 步的 key |
-| `the judge ... no balance left` | 请人给 DeepSeek 充值，然后重跑，只会补做判分 |
+| `deepseek: the account has no balance left` 或 `the judge ... no balance left` | 请人给 DeepSeek 充值，然后重跑 |
+| `deepseek: it does not accept the key` 或 `the judge ... wrong key` | 检查第 3 步的 key |
+| `... searches in a row found nothing at all` | 搜索接口可能改了格式，把 `.out` 的最后 50 行发给负责人 |
 | `... requests in a row failed` / `did not answer` | 网络问题，恢复后重跑 |
 | `out of memory, continuing with gen_tokens = ...` | 不用管，程序已经自己调小了 |
 | `... holds batches that were made with other settings` | 说明代码或设置中途被改过，先弄清楚改了什么，不要直接删 |

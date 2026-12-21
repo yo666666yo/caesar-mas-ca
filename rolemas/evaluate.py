@@ -9,16 +9,16 @@ The teams of the main table (scripts/run_eval.sh runs all of them, with the same
     WideSeek    planner WideSeek-R1-4b        workers Qwen3-4B            where our training starts
     RoleMAS      planner final_model/planner   workers final_model/worker  the same team after our training
 
-    # GAIA validation, questions without attachments, live web search (Tavily), DeepSeek judge
+    # GAIA validation, questions without attachments, live web search and judge by DeepSeek
     python -m rolemas.evaluate --bench gaia --data <gaia metadata.parquet> \
         --planner-model <planner> --worker-model <workers> --aggregator-model <Qwen3-4B-Instruct-2507> \
-        --search tavily --cache <shared cache dir> --judge deepseek --out results/gaia_<name>
+        --search deepseek --cache <shared cache dir> --judge deepseek --out results/gaia_<name>
 
     # BrowseComp, 300 questions fixed by seed (rows saved in data/browsecomp_eval300_seed2027.json)
     python -m rolemas.evaluate --bench browsecomp --data <browse_comp_test_set.csv> \
         --exclude-train <browsecomp-plus dir> --planner-model <planner> --worker-model <workers> \
         --aggregator-model <Qwen3-4B-Instruct-2507> \
-        --search tavily --cache <shared cache dir> --judge deepseek --out results/bc_<name>
+        --search deepseek --cache <shared cache dir> --judge deepseek --out results/bc_<name>
 
 Modes
     --mode decompose   the Planner's plans are executed (default)
@@ -28,7 +28,7 @@ Modes
     --prune-threshold  drop a subtask before execution when the Worker model's start reading is below the
                        threshold (needs a RoleMAS-trained Worker model, whose readings are trained).
 
-Keys are read from the environment (TAVILY_API_KEY, DEEPSEEK_API_KEY); they are never arguments.
+The key is read from the environment (DEEPSEEK_API_KEY, with --search tavily also TAVILY_API_KEY); it is never an argument.
 Decoding is greedy; --samples n adds n sampled runs per question (avg@n, pass@n). The team answers after every round; its answers
 after rounds 1, 2, 4 and 8 are graded too, which shows what the accuracy would be with fewer rounds (accuracy_after_round).
 
@@ -181,7 +181,7 @@ def main():
     ap.add_argument("--planner-thinking", action="store_true", help="let the Planner think first (thinking checkpoints)")
     ap.add_argument("--planner-max-new", type=int, default=0, help="token budget of a plan (raise it with thinking)")
     ap.add_argument("--mode", default="decompose", choices=["decompose", "control"])
-    ap.add_argument("--search", default="tavily", choices=["tavily", "bm25"])
+    ap.add_argument("--search", default="deepseek", choices=["deepseek", "tavily", "bm25"])
     ap.add_argument("--cache", default="", help="web search cache; share it between all systems that are compared")
     ap.add_argument("--max-requests", type=int, default=0, help="stop when the cache holds this many web requests (0: no limit)")
     ap.add_argument("--index", default="")

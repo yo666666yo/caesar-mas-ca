@@ -7,8 +7,9 @@
 #   RUNS      output directory of training runs            (default: ./runs)
 #   RESULTS   output directory of evaluations              (default: ./results)
 #   PY        python                                       (default: python)
-# Keys (evaluation only). Either export TAVILY_API_KEY / DEEPSEEK_API_KEY yourself, or point TAVILY_KEY_FILE /
-# DEEPSEEK_KEY_FILE at files with mode 600; they are read into the environment here and never echoed or logged.
+# Key (evaluation only): DeepSeek searches the web and grades the answers. Either export DEEPSEEK_API_KEY yourself, or point
+# DEEPSEEK_KEY_FILE at a file with mode 600; it is read into the environment here and never echoed or logged. The same with
+# TAVILY_API_KEY / TAVILY_KEY_FILE, which is only needed with SEARCH=tavily.
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PY=${PY:-python}
 RUNS=${RUNS:-$ROOT/runs}

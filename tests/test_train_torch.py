@@ -77,7 +77,7 @@ def reply(p, greedy):
     calls = p.count("Search results:")
     if calls == 0 or not greedy and calls < 4 and torch.rand(1) < 0.5:          # one search or several
         return "<search>{}</search>".format(re.search(r"Your subtask:\n(.*)", p).group(1).split("<|")[0].strip())
-    docid, passage = re.search(r"Search results:\n\[(\w+)\][^\n]*\n([^\n]+)", p).groups()
+    docid, passage = re.search(r"Search results:\n\[([^\]]+)\][^\n]*\n([^\n]+)", p).groups()
     return '<report>\nFinding: see the quote.\nEvidence: "{}" [{}]\n</report>'.format(" ".join(passage.split()[:5]), docid)
 
 
@@ -251,6 +251,26 @@ class TrainTest(unittest.TestCase):
             self.assertEqual((rounds["mean"], rounds["ended"]["done"], rounds["malformed"], rounds["wrong_to_right"]), (2.0, 1, 0, 0))
             self.assertEqual(sorted(r["greedy_accuracy_after_round"], key=int), ["1", "2", "4", "8", "20"])
             self.assertEqual(set(r["greedy_accuracy_after_round"].values()), {r["greedy_accuracy"]})
+
+    def test_an_evaluation_on_the_web(self):
+        from rolemas import evaluate, judge, tools
+
+        def web(url, body, key, timeout):
+            self.assertEqual((url, key), ("https://api.deepseek.com/v1/tools/search", "x"))
+            words = set(body["query"].split())
+            best = sorted(DOCS, key=lambda d: -len(words & set(d[1].split())))[:body["count"]]
+            return {"results": [{"url": "https://films.org/" + i, "title": i, "summary": "", "content": "[Films](/) " + t} for i, t in best]}
+        with patch.object(tools, "_post", web), patch.dict("os.environ", {"DEEPSEEK_API_KEY": "x"}), \
+                patch.object(judge.LLMJudge, "_one", lambda j, prompt: "correct: yes"):
+            for out in ("web", "again"):
+                self.run_main(evaluate, "--bench", "jsonl", "--data", str(self.d / "dev.jsonl"), "--search", "deepseek", "--cache",
+                              str(self.d / "cache"), "--judge", "deepseek", "--device", "cpu", "--out", str(self.d / out),
+                              "--planner-model", str(self.d / "wideseek"), "--worker-model", str(self.d / "base"),
+                              "--aggregator-model", str(self.d / "base"))
+        first, second = (json.loads((self.d / out / "result.json").read_text()) for out in ("web", "again"))
+        self.assertEqual((first["greedy_accuracy"], first["greedy_cost"]["reports"]["verified"]), (1.0, 3))
+        self.assertGreater(first["tool_stats"]["search_requests"], 0)
+        self.assertEqual(second["tool_stats"]["search_requests"], 0)        # everything comes from the cache
 
     def test_an_evaluation_goes_on_after_the_last_finished_batch(self):
         from rolemas import evaluate

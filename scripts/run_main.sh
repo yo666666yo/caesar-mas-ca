@@ -7,18 +7,18 @@
 # Start it again after an interruption: finished parts are skipped and the training goes on from its last saved state.
 #
 #   source /data/rolemas/paths.sh
-#   export TAVILY_KEY_FILE=... DEEPSEEK_KEY_FILE=...          # or TAVILY_API_KEY and DEEPSEEK_API_KEY
+#   export DEEPSEEK_KEY_FILE=...                              # or DEEPSEEK_API_KEY: web search and grading in the evaluation
 #   nohup bash scripts/run_main.sh 0 > main.log 2>&1 &        # GPU 0; "0 1" also uses GPU 1, for the 30B Planner of part 2
 #
 # Optional: SEED (default 1), PLANNER_CHECK=0 (leave out part 2, or go on in spite of its result), TRAIN_ONLY=1 (stop after 3, no
-# keys needed), EXTRA (settings for all parts, for example EXTRA="--set gen_tokens=60000" on a GPU with less than 80 GB).
+# key needed), EXTRA (settings for all parts, for example EXTRA="--set gen_tokens=60000" on a GPU with less than 80 GB).
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/env.sh"
 need WIDESEEK MODEL BCP INDEX
 TRAIN_ONLY=${TRAIN_ONLY:-}
 PLANNER_CHECK=${PLANNER_CHECK:-1}
-[ -n "$TRAIN_ONLY" ] || need GAIA BC_CSV CACHE TAVILY_API_KEY DEEPSEEK_API_KEY
+[ -n "$TRAIN_ONLY" ] || need GAIA BC_CSV CACHE DEEPSEEK_API_KEY
 if [ "$PLANNER_CHECK" != 0 ]; then
   [ -n "${SWARM:-}" ] && [ -e "$SWARM/config.json" ] || { echo "SearchSwarm-30B-A3B is not there. Either download it (61 GB) with
   python scripts/download_assets.py --root <root> --only swarm        and source <root>/paths.sh again,

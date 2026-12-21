@@ -156,8 +156,8 @@ class ConfigTest(unittest.TestCase):
             self.assertNotEqual(load_config(os.path.join(folder, name)).to_dict(), Config().to_dict(), name)
 
 
-class WebServiceTest(unittest.TestCase):
-    """What happens when Tavily or DeepSeek does not answer (no request leaves the machine)."""
+class WebServices:
+    """What happens when a web service is asked, is busy or refuses (no request leaves the machine)."""
 
     def setUp(self):
         from unittest.mock import patch
@@ -165,35 +165,35 @@ class WebServiceTest(unittest.TestCase):
         from rolemas import tools
         self.tools, self.tmp, self.sent, self.waited = tools, tempfile.TemporaryDirectory(), [], []
         self.addCleanup(self.tmp.cleanup)
-        self.replies = {}
-        for target, new in ((tools, self.post), (tools.time, self.waited.append)):
-            p = patch.object(target, "_post" if target is tools else "sleep", new)
+        self.replies, self.empty = {}, False
+        for target, name, new in ((tools, "_post", self.post), (tools.time, "sleep", self.waited.append)):
+            p = patch.object(target, name, new)
             p.start()
             self.addCleanup(p.stop)
-        p = patch.dict(os.environ, {"TAVILY_API_KEY": "x", "ROLEMAS_TEST_KEY": "x"})
+        p = patch.dict(os.environ, {"TAVILY_API_KEY": "x", "DEEPSEEK_API_KEY": "x", "ROLEMAS_TEST_KEY": "x"})
         p.start()
         self.addCleanup(p.stop)
 
     def post(self, url, body, key, timeout):
         """Answers a search with one page about the query, unless self.replies holds error codes for it."""
         import urllib.error
-        q = body.get("query") or body["urls"][0]
+        q = body.get("query") or body.get("url") or body["urls"][0]
         self.sent.append(q)
         if self.replies.get(q):
             code = self.replies[q].pop(0)
             raise urllib.error.HTTPError(url, code, "", {"Retry-After": "7"} if code == 429 else {}, None)
-        return {"results": [{"url": "http://" + q, "title": q, "content": q, "raw_content": "page " + q}]}
+        return self.answer(q, search="query" in body)
 
     def web(self, **kw):
-        return self.tools.TavilyTools(self.tmp.name, **kw)
+        return getattr(self.tools, self.service)(self.tmp.name, **kw)
 
     def test_every_request_is_sent_once(self):
         web = self.web()
-        got = web.search(["a", "b", "a"], 3)
-        self.assertEqual([hits[0]["title"] for hits in got], ["a", "b", "a"])
-        self.assertEqual(web.open(["http://a", "nonsense", "http://a"], 5), ["page http://a", None, "page http://a"])
+        got = web.search(["a", "b", "a", " "], 3)
+        self.assertEqual([hits[0]["title"] for hits in got[:3]] + got[3:], ["a", "b", "a", []])
+        self.assertEqual(web.open(["http://z", "nonsense", "http://z"], 5), ["page http://z", None, "page http://z"])
         self.assertEqual(self.web().search(["b"], 3), got[1:2])
-        self.assertEqual(sorted(self.sent), ["a", "b", "http://a"])
+        self.assertEqual(sorted(self.sent), ["a", "b", "http://z"])
 
     def test_a_busy_service_is_asked_again(self):
         self.replies = {"a": [429, 500], "b": [400]}
@@ -203,7 +203,7 @@ class WebServiceTest(unittest.TestCase):
         self.assertEqual(web.stats["failures"], 1)
 
     def test_no_credits_stop_the_program(self):
-        for code in (401, 432, 433):
+        for code in self.no_credits:
             self.replies = {"a": [code]}
             with self.assertRaises(self.tools.ServiceError):
                 self.web().search(["a"], 3)
@@ -212,6 +212,12 @@ class WebServiceTest(unittest.TestCase):
             self.web(workers=1).search([str(i) for i in range(30)], 3)
         self.assertEqual(len(set(self.sent) - {"a"}), 20)
 
+    def test_a_service_that_never_finds_anything_stops_the_program(self):
+        self.empty = True
+        with self.assertRaises(self.tools.ServiceError):
+            self.web(workers=1).search([str(i) for i in range(60)], 3)
+        self.assertEqual(len(self.sent), 50)
+
     def test_the_limit_counts_all_programs_that_share_the_cache(self):
         self.web().search(["a", "b"], 3)
         web = self.web(max_requests=3, workers=1)
@@ -219,6 +225,58 @@ class WebServiceTest(unittest.TestCase):
         self.assertEqual(len(web.search(["c"], 3)[0]), 1)               # what is there can still be read
         with self.assertRaises(self.tools.ServiceError):
             web.search(["d"], 3)
+
+
+class TavilyTest(WebServices, unittest.TestCase):
+    service, no_credits = "TavilyTools", (401, 432, 433)
+
+    def answer(self, q, search):
+        page = {"url": "http://" + q, "title": q, "content": q, "raw_content": "page " + q}
+        return {"results": [] if self.empty else [page]}
+
+
+class DeepSeekTest(WebServices, unittest.TestCase):
+    service, no_credits = "DeepSeekTools", (401, 402)
+    content = ""
+
+    def answer(self, q, search):
+        if not search:
+            return {"title": q, "content": "page " + q}
+        hit = {"url": "http://" + q, "title": q, "snippet": "short", "summary": "a longer summary", "content": self.content}
+        return {"results": [] if self.empty else [hit]}
+
+    def test_a_hit_shows_the_passage_that_fits_and_its_page_can_be_opened(self):
+        self.content = "![logo](x.png) [Start](http://home) " + "filler " * 300 + "Nolan was [born](http://b) in London. " + "more " * 300
+        web = self.web()
+        text = web.search(["where was nolan born"], 3)[0][0]["text"]
+        self.assertIn("Nolan was born in London.", text)
+        self.assertEqual(len(text.split()), 120)
+        self.assertEqual(web.open(["http://where was nolan born"], 3), ["Start filler filler"])
+        self.assertEqual(len(self.sent), 1)                             # the page came with the hit
+        self.content = ""
+        self.assertEqual(web.search(["no text"], 3)[0][0]["text"], "a longer summary")
+
+    def test_a_page_that_cannot_be_read_is_asked_for_once(self):
+        self.replies = {"http://x": [404], "http://y": [403]}
+        for _ in range(2):
+            self.assertEqual(self.web().open(["http://x", "http://y"], 5), [None, None])
+        self.assertEqual((sorted(self.sent), self.waited), (["http://x", "http://y"], []))
+
+    def test_answers_in_another_format_stop_the_program(self):
+        self.answer = lambda q, search: {"data": []}
+        with self.assertRaises(self.tools.ServiceError):
+            self.web(workers=1).search([str(i) for i in range(30)], 3)
+
+
+class JudgeServiceTest(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+
+        from rolemas import tools
+        self.tools = tools
+        for p in (patch.object(tools.time, "sleep", lambda s: None), patch.dict(os.environ, {"ROLEMAS_TEST_KEY": "x"})):
+            p.start()
+            self.addCleanup(p.stop)
 
     def test_the_judge(self):
         import io

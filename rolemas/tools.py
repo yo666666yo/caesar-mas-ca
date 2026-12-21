@@ -3,13 +3,10 @@
     search(queries, k)   -> per query a list of {"docid", "title", "text"}
     open(ids, words)     -> per id the text of that document / page, or None
 
-TavilyTools   live web (GAIA, BrowseComp). The key is read from the environment variable TAVILY_API_KEY and is never
-              written to disk, logs or argv. Every response is cached on disk by (endpoint, argument), so a rerun of
-              an evaluation sends no new requests and every arm that shares the cache directory sees the same pages.
-              When the key is refused or out of credits, the program stops: searches without results would look like
-              mistakes of the team.
-BM25Tools     a fixed local corpus (training on BrowseComp-Plus), fully offline.
-StaticTools   a dictionary; for tests and dry runs.
+DeepSeekTools   the live web (GAIA, BrowseComp) through the Search and Fetch services of DeepSeek; same key as the judge
+TavilyTools     the same through Tavily (--search tavily); teams that are compared must use the same service
+BM25Tools       a fixed local corpus (training on BrowseComp-Plus), fully offline
+StaticTools     a dictionary; for tests and dry runs
 """
 from __future__ import annotations
 
@@ -25,13 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
-TAVILY_KEY_ENV = "TAVILY_API_KEY"
-TAVILY_SEARCH = "https://api.tavily.com/search"
-TAVILY_EXTRACT = "https://api.tavily.com/extract"
-MAX_QUERY = 1500                        # characters of a query that Tavily accepts
 AGENT = {"User-Agent": "rolemas/1.0"}   # some services turn the default of urllib away
-TAVILY_REFUSES = {401: "it does not accept the key", 432: "the key or its plan has no credits left",
-                  433: "the pay-as-you-go limit of the account is reached"}
 
 
 class ServiceError(RuntimeError):
@@ -45,18 +36,46 @@ def _post(url: str, body: Dict, key: str, timeout: float) -> Dict:
         return json.loads(f.read())
 
 
-class TavilyTools:
-    def __init__(self, cache_dir: str, timeout: float = 30.0, retries: int = 6, workers: int = 8,
-                 search_depth: str = "basic", max_requests: int = 0):
+def plain_text(markdown: Optional[str]) -> str:
+    """Without images and without the addresses of links, which would use up the words that a Worker is shown."""
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", markdown or "")
+    return re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text).strip()
+
+
+class WebTools:
+    """A web search service. The key is read from the environment and never written to disk, logs or argv. Every answer is cached on
+    disk by its request, so a rerun of an evaluation sends no new requests, and every team that shares the cache directory sees the
+    same pages. When the service refuses the key or the account is empty, the program stops: searches without results would look
+    like mistakes of the team."""
+
+    name = key_env = ""
+    refuses: Dict[int, str] = {}        # status codes after which no other request can succeed
+    unreadable = ()                     # status codes that say that a page cannot be opened, now or later
+
+    def __init__(self, cache_dir: str, timeout: float = 60.0, retries: int = 6, workers: int = 8, max_requests: int = 0):
         """max_requests: stop when the cache holds this many answers, from all programs that share it (0: no limit)."""
-        self.key = os.environ.get(TAVILY_KEY_ENV, "")
+        self.key = os.environ.get(self.key_env, "")
         if not self.key:
-            raise RuntimeError("environment variable {} is not set".format(TAVILY_KEY_ENV))
+            raise RuntimeError("environment variable {} is not set".format(self.key_env))
         self.cache = Path(cache_dir)
         self.cache.mkdir(parents=True, exist_ok=True)
-        self.timeout, self.retries, self.workers, self.search_depth = timeout, retries, workers, search_depth
+        self.timeout, self.retries, self.workers = timeout, retries, workers
         self.stats = {"search_requests": 0, "open_requests": 0, "cache_hits": 0, "failures": 0}
         self.max_requests, self.answers, self.failed_in_a_row, self.stopped = max_requests, self._count(), 0, ""
+        self.searched = self.found = 0
+
+    def _ask(self, kind: str, arg: List):
+        """One request: the hits of a search [query, k], or the text of the page [url]."""
+        raise NotImplementedError
+
+    def _file(self, kind: str, arg: List, suffix: str = ".json") -> Path:
+        return self.cache / (hashlib.sha256(json.dumps([self.name, kind, arg]).encode()).hexdigest() + suffix)
+
+    @staticmethod
+    def _write(f: Path, value) -> None:
+        tmp = f.with_suffix(".tmp{}-{}".format(os.getpid(), threading.get_ident()))
+        tmp.write_text(json.dumps(value, ensure_ascii=False))
+        tmp.replace(f)
 
     def _count(self) -> int:
         return sum(e.name.endswith(".json") for e in os.scandir(self.cache))
@@ -74,9 +93,9 @@ class TavilyTools:
         if self.max_requests and self.answers >= self.max_requests:
             self._stop("the limit of {} web requests is reached (--max-requests)".format(self.max_requests))
 
-    def _cached(self, kind: str, arg, fetch, nothing):
-        name = hashlib.sha256(json.dumps(["tavily", kind, arg]).encode()).hexdigest()
-        f = self.cache / (name + ".json")
+    def _answer(self, kind: str, arg: List):
+        nothing = [] if kind == "search" else ""
+        f = self._file(kind, arg)
         if f.exists():
             self.stats["cache_hits"] += 1
             return json.loads(f.read_text())
@@ -85,49 +104,39 @@ class TavilyTools:
         for attempt in range(self.retries):
             try:
                 self.stats[kind + "_requests"] += 1
-                value = fetch()
+                value = self._ask(kind, arg)
             except urllib.error.HTTPError as exc:
                 error = "HTTP {}".format(exc.code)
-                if exc.code in TAVILY_REFUSES:
-                    self._stop("Tavily: {} (HTTP {})".format(TAVILY_REFUSES[exc.code], exc.code))
-                if exc.code in (400, 404, 422):                 # this query or address is not accepted, now or later
+                if exc.code in self.refuses:
+                    self._stop("{}: {} (HTTP {})".format(self.name, self.refuses[exc.code], exc.code))
+                if kind == "open" and exc.code in self.unreadable:
+                    value = nothing
+                elif exc.code in (400, 404, 413, 422):          # this query or address is not accepted, now or later
                     break
-                after = (exc.headers or {}).get("Retry-After") or ""
-                time.sleep(min(60.0, float(after)) if after.isdigit() else 2.0 ** attempt)
-                continue
-            except Exception as exc:  # noqa: BLE001 - timeouts, broken connections
+                else:
+                    after = (exc.headers or {}).get("Retry-After") or ""
+                    time.sleep(min(60.0, float(after)) if after.isdigit() else 2.0 ** attempt)
+                    continue
+            except Exception as exc:  # noqa: BLE001 - timeouts, broken connections, answers in another format
                 error = type(exc).__name__
                 time.sleep(2.0 ** attempt)
                 continue
-            tmp = f.with_suffix(".tmp{}-{}".format(os.getpid(), threading.get_ident()))
-            tmp.write_text(json.dumps(value, ensure_ascii=False))
-            tmp.replace(f)
+            self._write(f, value)
             self.answers += 1
             self.failed_in_a_row = 0
+            if kind == "search":
+                self.searched, self.found = self.searched + 1, self.found + bool(value)
+                if self.searched >= 50 and not self.found:
+                    self._stop("{}: {} searches in a row found nothing at all".format(self.name, self.searched))
             return value
         self.stats["failures"] += 1                             # a single failure behaves like an empty result
         self.failed_in_a_row += 1
         if self.failed_in_a_row >= 20:
-            self._stop("Tavily: {} requests in a row failed, the last one with {}".format(self.failed_in_a_row, error))
+            self._stop("{}: {} requests in a row failed, the last one with {}".format(self.name, self.failed_in_a_row, error))
         return nothing
 
-    def _search_one(self, query: str, k: int) -> List[Dict]:
-        def fetch():
-            d = _post(TAVILY_SEARCH, {"query": query[:MAX_QUERY], "max_results": k, "search_depth": self.search_depth},
-                      self.key, self.timeout)
-            return [{"docid": r.get("url", ""), "title": r.get("title", ""), "text": r.get("content", "")}
-                    for r in d.get("results", [])][:k]
-        return self._cached("search", [query, k], fetch, []) if query.strip() else []
-
     def _open_one(self, url: str) -> Optional[str]:
-        if not re.match(r"^https?://", url or ""):
-            return None
-
-        def fetch():
-            d = _post(TAVILY_EXTRACT, {"urls": [url], "format": "text"}, self.key, max(self.timeout, 60.0))
-            results = d.get("results", [])
-            return results[0].get("raw_content", "") if results else ""
-        return self._cached("open", [url], fetch, "") or None
+        return (self._answer("open", [url]) or None) if re.match(r"^https?://", url or "") else None
 
     def _each_once(self, get, args: Sequence[str]) -> List:
         """get() of every argument, many at a time; an argument that occurs twice is asked for once."""
@@ -137,10 +146,57 @@ class TavilyTools:
         return [found[a] for a in args]
 
     def search(self, queries: Sequence[str], k: int) -> List[List[Dict]]:
-        return self._each_once(lambda q: self._search_one(q, k), queries)
+        return self._each_once(lambda q: self._answer("search", [q, k]) if q.strip() else [], queries)
 
     def open(self, ids: Sequence[str], words: int) -> List[Optional[str]]:
         return [" ".join(p.split()[:words]) if p else None for p in self._each_once(self._open_one, ids)]
+
+
+class DeepSeekTools(WebTools):
+    """https://api-docs.deepseek.com/guides/search/. A hit comes with the text of its page. As in the corpus that we train on, the
+    Worker is shown the passage with the most words of its query, and it can open the page, which needs no other request."""
+
+    name, key_env = "deepseek", "DEEPSEEK_API_KEY"
+    refuses = {401: "it does not accept the key", 402: "the account has no balance left"}
+    unreadable = (403, 404)
+    URL = "https://api.deepseek.com/v1/tools/"
+    KEEP = 1000                         # words of a page that are kept for opening it
+
+    def _ask(self, kind, arg):
+        if kind == "open":
+            return plain_text(_post(self.URL + "fetch", {"url": arg[0]}, self.key, self.timeout)["content"])
+        query, k = arg
+        hits, terms = [], set(BM25Tools.tokenize(query))
+        body = {"query": query[:10000], "count": k, "need_content": True}
+        for r in _post(self.URL + "search", body, self.key, self.timeout)["results"][:k]:
+            page, text = plain_text(r.get("content")), r.get("summary") or r.get("snippet") or ""
+            if page:
+                text = BM25Tools.best_window(page, terms)
+                f = self._file("open", [r["url"]], ".page")
+                if not f.exists():
+                    self._write(f, " ".join(page.split()[:self.KEEP]))
+            hits.append({"docid": r["url"], "title": r.get("title") or "", "text": text})
+        return hits
+
+    def _open_one(self, url):
+        f = self._file("open", [url], ".page")
+        return json.loads(f.read_text()) if f.exists() else super()._open_one(url)
+
+
+class TavilyTools(WebTools):
+    """https://docs.tavily.com, basic search and extract."""
+
+    name, key_env = "tavily", "TAVILY_API_KEY"
+    refuses = {401: "it does not accept the key", 432: "the key or its plan has no credits left",
+               433: "the pay-as-you-go limit of the account is reached"}
+
+    def _ask(self, kind, arg):
+        if kind == "open":
+            results = _post("https://api.tavily.com/extract", {"urls": arg, "format": "text"}, self.key, self.timeout)["results"]
+            return results[0].get("raw_content") or "" if results else ""
+        body = {"query": arg[0][:1500], "max_results": arg[1], "search_depth": "basic"}
+        return [{"docid": r["url"], "title": r.get("title") or "", "text": r.get("content") or ""}
+                for r in _post("https://api.tavily.com/search", body, self.key, self.timeout)["results"][:arg[1]]]
 
 
 class BM25Tools:

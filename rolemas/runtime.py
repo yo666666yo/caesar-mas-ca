@@ -51,8 +51,9 @@ def build_tools(search: str, index: str = "", cache: str = "", max_requests: int
         if not index:
             raise ValueError("--index is required with --search bm25")
         return TL.BM25Tools(index), "corpus"
-    if search == "tavily":
+    web = {"deepseek": TL.DeepSeekTools, "tavily": TL.TavilyTools}
+    if search in web:
         if not cache:
-            raise ValueError("--cache is required with --search tavily")
-        return TL.TavilyTools(cache, max_requests=max_requests), "web"
+            raise ValueError("--cache is required with --search {}".format(search))
+        return web[search](cache, max_requests=max_requests), "web"
     raise ValueError(search)
