@@ -98,7 +98,8 @@ class FakeWorker(Fake):
 
     def read(self, contexts):
         self.contexts = contexts
-        return [0.5 if "Page [" in c or "Finding: see the quote." in c else 0.2 for c in contexts]
+        return [(0.3 if self.subtask(c) in FINDS else 0.05) if PR.READ_ALONE in c else
+                0.5 if "Page [" in c or "Finding: see the quote." in c else 0.2 for c in contexts]
 
 
 class FakeAggregator(Fake):
@@ -306,23 +307,59 @@ class CreditTest(unittest.TestCase):
 
     def test_the_luck_of_the_workers_is_removed(self):
         w = World()
-        ps, _, info, state = w.credit(beta=1.0)
+        ps, vs, info, state = w.credit(beta=1.0)
         self.assertEqual(info["beta"], 1.0)
-        # reading differences: +0.3 for a Worker that found its page, 0 - 0.2 for one whose report was discarded
-        ya, yb = 0.45 - (0.3 + (0.3 - 0.2) / 2), 0.055 - (-0.2 + (-0.2 + 0.3) / 2)
+        (a, b), (c, d) = w.group
+        film, city, lost, none, again, late = [r.rounds[t].blocks[0] for r, t in ((a, 0), (a, 1), (b, 1), (c, 0), (c, 1), (d, 1))]
+        # S_k: what the Aggregator makes of each report alone. The city alone is worth 0.75, whatever the first round found, and a
+        # discarded report is worth what the Aggregator does without any report
+        self.close({i: x.alone for i, x in enumerate((film, city, lost, none, again, late))},
+                   {0: 0.10, 1: 0.75, 2: 0.01, 3: 0.01, 4: 0.01, 5: 0.10})
+        self.assertEqual([x.expected for x in (film, city, lost, none, again, late)], [0.3, 0.3, 0.05, 0.05, 0.05, 0.3])
+        self.assertEqual({x.readings[0] for x in (film, city, lost, none, again, late)}, {0.2})   # E_k is another reading than V[0]
+        # luck D_k = S_k - E_k
+        ya, yb = 0.45 - (-0.20 + (0.45 - 0.04) / 2), 0.055 - (-0.04 + (-0.04 - 0.20) / 2)
         self.close(self.planner_credits(ps, info), {
-            FIRST[0]: ya - yb, FIRST[1]: yb - ya, SECOND[0]: (0.80 - 0.3) - (0.10 + 0.2), SECOND[1]: (0.10 + 0.2) - (0.80 - 0.3),
-            SECOND[2]: (0.01 + 0.2) - (0.10 - 0.3), SECOND[3]: (0.10 - 0.3) - (0.01 + 0.2)})
+            FIRST[0]: ya - yb, FIRST[1]: yb - ya, SECOND[0]: (0.80 - 0.45) - (0.10 + 0.04), SECOND[1]: (0.10 + 0.04) - (0.80 - 0.45),
+            SECOND[2]: (0.01 + 0.04) - (0.10 + 0.20), SECOND[3]: (0.10 + 0.20) - (0.01 + 0.04)})
         self.assertEqual(state.beta.seen, 2)                             # this batch is history for the next update
         sd, dd = state.beta.hist[-1]
-        d = [0.35, -0.15]
-        self.assertAlmostEqual(dd, sum((x - 0.1) ** 2 for x in d))
-        self.assertAlmostEqual(sd, (0.45 - 0.2525) * (d[0] - 0.1) + (0.055 - 0.2525) * (d[1] - 0.1))
-        # one drift check per round: 2 first-round subtasks, 4 second-round subtasks
-        self.assertEqual([len(c.hist[-1]) for c in state.calib], [2, 4])
+        luck = [-0.20 + 0.205, -0.04 - 0.12]
+        m = sum(luck) / 2
+        self.assertAlmostEqual(dd, sum((x - m) ** 2 for x in luck))
+        self.assertAlmostEqual(sd, (0.45 - 0.2525) * (luck[0] - m) + (0.055 - 0.2525) * (luck[1] - m))
+        # one drift check per round: 2 first-round subtasks, 4 second-round subtasks, each with (E_k, S_k)
+        self.assertEqual([[(u, round(z, 6)) for u, z in c.hist[-1]] for c in state.calib],
+                         [[(0.3, 0.10), (0.05, 0.01)], [(0.3, 0.75), (0.05, 0.01), (0.05, 0.01), (0.3, 0.10)]])
         other = CR.CreditState(w.cfg)
         other.load_state(state.state())
         self.assertEqual(other.state(), state.state())
+
+    def test_what_a_report_is_worth_alone_is_learned_from_the_question_and_the_subtask(self):
+        w = World()
+        _, vs, _, _ = w.credit()
+        alone = [v for v in vs if PR.READ_ALONE in v.context]
+        self.assertEqual([round(v.target, 6) for v in alone], [0.10, 0.75, 0.01, 0.01, 0.01, 0.10])
+        for v, sub in zip(alone, ("Which film won Best Visual Effects in 2010", "The film is Inception, find where its director was born",
+                                  "Find where the director of this film was born", "Search the question itself")):
+            self.assertIn(QUESTION, v.context)
+            self.assertIn("Your subtask:\n" + sub + "\n", v.context)
+            self.assertNotIn("(uses report", v.context)
+            self.assertNotIn("plan", v.context.split(PR.READ_ALONE)[1])
+            self.assertNotIn("Search results:", v.context)               # read once, before the Worker starts
+        # the report is shown to the Aggregator without its round, so nothing but the question, the subtask and the report counts
+        prompts = [CR.alone_key(ln)[2] for ln in CR.executed_lines([w.group])]
+        self.assertEqual([[(t, k) for t, k, _, _ in p] for p in prompts], [[(0, 0)], [(0, 0)], [], [], [], [(0, 0)]])
+
+    def test_the_switch_only_turns_the_subtraction_off(self):
+        on, off = World(), World(subtract_luck=False)
+        a, b = on.credit(beta=1.0), off.credit(beta=1.0)
+        self.assertEqual((a[2]["beta"], b[2]["beta"], b[2]["beta_fit"]), (1.0, 0.0, 1.0))
+        self.assertAlmostEqual(self.planner_credits(b[0], b[2])[FIRST[0]], 0.395)                 # the plain final score
+        self.assertEqual(a[1], b[1])                                     # the readings are trained on the same targets
+        self.assertEqual(a[3].state(), b[3].state())                     # beta and the drift check keep their history
+        self.assertEqual(a[2]["luck_abs"], b[2]["luck_abs"])
+        self.assertEqual([s.advantage for s in a[0] if s.role == "worker"], [s.advantage for s in b[0] if s.role == "worker"])
 
     def test_worker_step_credit_and_reading_targets(self):
         w = World()
@@ -334,8 +371,9 @@ class CreditTest(unittest.TestCase):
         self.assertAlmostEqual(film.advantages[1], 0.3 + 0.95 * last)
         self.assertAlmostEqual(film.advantages[0], 0.95 * film.advantages[1])
         workers = [s for s in ps if s.role == "worker"]
-        self.assertEqual((len(workers), len(vs)), (15, 15 + 6))          # one sample per step, one target per reading
-        self.assertAlmostEqual(vs[3].target, 0.44)                       # the hand-off reading is regressed on the contribution
+        # one sample per step; one target per reading: E_k before each of the 6 Workers, V before each step and after each hand-off
+        self.assertEqual((len(workers), len(vs)), (15, 6 + 15 + 6))
+        self.assertAlmostEqual(vs[6 + 3].target, 0.44)                   # the hand-off reading is regressed on the contribution
         # a second-round step counts half as much as a first-round step (B = 2)
         city = w.group[0][0].rounds[1].blocks[0]
         ratio = lambda s, a: s.advantage / a  # noqa: E731
@@ -364,7 +402,11 @@ class CreditTest(unittest.TestCase):
         w = World(worker_credit="report")
         _, vs, _, _ = w.credit()
         self.assertEqual(len(set(w.group[0][0].rounds[0].blocks[0].advantages)), 1)               # one number per report
-        self.assertEqual(len(vs), 21)                                    # the readings still feed the Planner credit
+        self.assertEqual(len(vs), 6)                                     # only the readings of the Planner credit are left
+        self.assertTrue(all(PR.READ_ALONE in v.context for v in vs))
+        _, vs, _, _ = World(planner_credit="shared").credit()
+        self.assertEqual(len(vs), 21)                                    # and only those of the Worker credit
+        self.assertFalse(any(PR.READ_ALONE in v.context for v in vs))
 
     def test_training_uses_the_sampled_tokens_of_the_right_model(self):
         cut = reply("1. Search the question itself", stopped=False)
@@ -381,8 +423,11 @@ class CreditTest(unittest.TestCase):
     def test_the_aggregator_reads_every_set_of_reports_once(self):
         w = World()
         _, _, info, _ = w.credit()
-        # sets: {}, {film}, {film, city}, {film of round 2}; leaving film and city out gives {} again
-        self.assertEqual(info["aggregator_passes"], 4)
+        # sets: {}, {film}, {film, city}, {film of round 2}; leaving film and city out gives {} again. Alone: city and the film of
+        # round 2 (the film of round 1 alone is what the Aggregator read after the first round)
+        self.assertEqual(info["aggregator_passes"], 4 + 2)
+        _, _, info, _ = World(planner_credit="shared").credit()
+        self.assertEqual(info["aggregator_passes"], 4)                   # nothing extra when the Planner credit does not need it
 
 
 class UpdateRoutingTest(unittest.TestCase):

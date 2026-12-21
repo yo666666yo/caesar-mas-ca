@@ -1,8 +1,8 @@
 """From executed trajectories to training samples: the glue between the team, the models and the two credit modules.
 
 Everything a credit needs beyond the trajectories themselves is a forward pass: `aggregator.logprob` (the frozen Aggregator's
-probability of the reference answer) and `worker.read` (the reading of a Worker). Nothing is generated, no search is re-run
-and no judge model is called.
+probability of the reference answer, given any set of reports) and `worker.read` (the readings of the Workers' model). Nothing
+is generated, no search is re-run and no judge model is called.
 
     groups[p][i]   the continuations of first-round plan i of question p (team.run_team): trajectories that share rounds[0]
     assign_credit  -> PolicySample (prompt, token ids, advantage) for every reply of the Planner and every Worker step,
@@ -146,10 +146,12 @@ def executed_lines(groups: Groups) -> List[Line]:
     return out
 
 
-def handoff_value(block: T.Block) -> float:
-    """What a Worker is worth once it has handed in: the reading after the hand-off, or exactly 0 when its report
-    was discarded and so cannot have moved the team score."""
-    return block.readings[-1] if block.visible else 0.0
+def alone_key(ln: Line) -> Tuple:
+    """The report of `ln` as the only one the Aggregator reads, or no report at all if it was discarded. It is always shown as
+    line 1 of round 1, so that the score depends on nothing but the question, the subtask and the report."""
+    b = ln.block
+    r = ln.trajectories[0]
+    return r.question, r.gold, ((0, 0, b.subtask, b.report),) if b.visible else ()
 
 
 def advantages(credits: Sequence[float], weights: Sequence[float]) -> Tuple[List[float], float]:
@@ -166,12 +168,17 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
     lines = executed_lines(groups)
     info: Dict = {}
 
-    # ---- 1. team scores, and the leave-one-out contribution of every report ------------------------------------
+    step_level = cfg.worker_credit == "step"
+    measured = cfg.planner_credit == "state"        # the luck of every Worker; cfg.subtract_luck decides whether it is subtracted
+    done = [ln for ln in lines if ln.block.steps]
+
+    # ---- 1. team scores: with all the reports, without one of them, and with one of them alone ------------------
     removed = [(ln, r, left_out(r, ln, cfg.remove_dependents)) for ln in lines if ln.block.visible for r in ln.trajectories]
     end_keys, first_keys = [score_key(r) for r in rollouts], [score_key(r, rounds=1) for r in rollouts]
     loo_keys = [score_key(r, without=gone) for _, r, gone in removed]
+    alone_keys = [alone_key(ln) for ln in done] if measured else []
     scorer = Scorer(aggregator)
-    scorer.scores(end_keys + first_keys + loo_keys)
+    scorer.scores(end_keys + first_keys + loo_keys + alone_keys)
     for r, end, first in zip(rollouts, end_keys, first_keys):
         r.score, r.first_score = scorer.cache[end], scorer.cache[first]
     for ln in lines:
@@ -179,25 +186,30 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
     for (ln, r, _), key in zip(removed, loo_keys):
         # the report of a first-round Worker is part of several trajectories: the mean over them
         ln.block.contribution += (r.score - scorer.cache[key]) / len(ln.trajectories)
+    for ln, key in zip(done, alone_keys):
+        ln.block.alone = scorer.cache[key]
 
-    # ---- 2. readings: before every step and after the hand-off, with the plans in the read message ------------
+    # ---- 2. readings of the Workers' model ---------------------------------------------------------------------
+    # Worker credit: the contribution of the report, predicted before every step and after the hand-off
+    # Planner credit: the score of the report alone, predicted once before the Worker starts
     contexts: List[str] = []
     spans = []
-    for ln in lines:
-        b = ln.block
-        if not b.steps:
-            continue
-        ctx = T.step_read_contexts(ln.plans, ln.k, b, worker.chat)
-        ctx.append(T.handoff_read_context(ln.question, ln.plans, ln.k, b, worker.chat, cfg, source))
+    for ln in done if step_level else []:
+        ctx = T.step_read_contexts(ln.plans, ln.k, ln.block, worker.chat)
+        ctx.append(T.handoff_read_context(ln.question, ln.plans, ln.k, ln.block, worker.chat, cfg, source))
         spans.append((ln, len(contexts), len(ctx)))
         contexts += ctx
-    use_readings = cfg.worker_credit == "step" or (cfg.planner_credit == "state" and cfg.use_reading_correction)
-    values = worker.read(contexts) if (use_readings and contexts) else [0.0] * len(contexts)
+    n_steps = len(contexts)
+    if measured:
+        contexts += [T.alone_read_context(ln.question, ln.block.subtask, worker.chat, cfg, source) for ln in done]
+    values = [float(v) for v in worker.read(contexts)] if contexts else []
     for ln, start, n in spans:
-        b = ln.block
-        b.readings = [float(v) for v in values[start:start + n]]
-        if not b.visible:
-            b.readings[-1] = 0.0            # a discarded report contributes nothing, and that is known exactly
+        ln.block.readings = values[start:start + n]
+        if not ln.block.visible:
+            ln.block.readings[-1] = 0.0     # a discarded report contributes nothing, and that is known exactly
+    for ln, v in zip(done, values[n_steps:]):
+        ln.block.expected = v
+    value_samples = [ValueSample(c, ln.block.alone) for ln, c in zip(done, contexts[n_steps:])]
 
     # ---- 3. Worker credit: one number per step -----------------------------------------------------------------
     lam = WC.annealed(update, cfg.warmup_updates, cfg.gae_lambda)
@@ -207,30 +219,28 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
         members = [r for family in group for r in family]
         for r, a in zip(members, PC.group_relative([r.score for r in members])):
             team_credit[id(r)] = a
-    value_samples: List[ValueSample] = []
-    done = [ln for ln, _, _ in spans]
     mean_contribution = mean(ln.block.contribution for ln in done)
     for ln, start, n in spans:
         b = ln.block
-        adv, targets = WC.worker_credit(b.readings, b.contribution, b.status == E.FABRICATED, lam, cfg.gamma, w, cfg.c_min)
-        if cfg.worker_credit == "report":
-            adv = [b.contribution - mean_contribution] * len(b.steps)
-        elif cfg.worker_credit == "shared":
-            adv = [mean(team_credit[id(r)] for r in ln.trajectories)] * len(b.steps)
-        b.advantages = adv
-        if use_readings:
-            value_samples += [ValueSample(c, t) for c, t in zip(contexts[start:start + n], targets)]
+        b.advantages, targets = WC.worker_credit(b.readings, b.contribution, b.status == E.FABRICATED,
+                                                 lam, cfg.gamma, w, cfg.c_min)
+        value_samples += [ValueSample(c, t) for c, t in zip(contexts[start:start + n], targets)]
+    if not step_level:                      # ablations: every step of a Worker gets the same number
+        for ln in done:
+            if cfg.worker_credit == "report":
+                same = ln.block.contribution - mean_contribution
+            else:
+                same = mean(team_credit[id(r)] for r in ln.trajectories)
+            ln.block.advantages = [same] * len(ln.block.steps)
     steps = [(ln, s, a) for ln in done for s, a in zip(ln.block.steps, ln.block.advantages)]
     adv, worker_scale = advantages([a for _, _, a in steps], [ln.weight for ln, _, _ in steps])
     policy_samples = [PolicySample(s.prompt, s.completion, sampled_tokens(s.completion), a, "worker")
                       for (_, s, _), a in zip(steps, adv)]
 
     # ---- 4. Planner credit: each round against the plans written from the same state ---------------------------
-    corrected = cfg.planner_credit == "state" and cfg.use_reading_correction
-    beta_fit = state.beta.beta() if corrected else 0.0
-    beta = beta_fit * state.beta_scale()
-    luck = {id(ln.block): PC.planner_diff(state.calib[ln.round].start(ln.block.readings[0]), handoff_value(ln.block))
-            for ln in done}
+    beta_fit = state.beta.beta() if measured else 0.0
+    beta = beta_fit * state.beta_scale() if cfg.subtract_luck else 0.0
+    luck = {id(ln.block): ln.block.alone - state.calib[ln.round].start(ln.block.expected) for ln in done} if measured else {}
 
     def round_luck(rd: T.Round) -> float:
         return sum(luck.get(id(b), 0.0) for b in rd.blocks)
@@ -258,14 +268,14 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
                        for (rd, _, _, _), a in zip(replies, adv)]
 
     # ---- 5. history for the next update (never used for the current one) ---------------------------------------
-    if corrected:
+    if measured:
         state.beta.add(*history)
-        info["calibration"] = [c.add([(ln.block.readings[0], handoff_value(ln.block)) for ln in done if ln.round == t])
+        info["calibration"] = [c.add([(ln.block.expected, ln.block.alone) for ln in done if ln.round == t])
                                for t, c in enumerate(state.calib)]
 
     # ---- 6. diagnostics --------------------------------------------------------------------------------------------
     blocks = [ln.block for ln in lines]
-    shown = [b for b in blocks if b.steps and b.visible]
+    read = [b for b in blocks if b.readings and b.visible]
     second_rounds = [r.rounds[1] for r in rollouts if len(r.rounds) > 1]
     second_lines = [used for rd in second_rounds for used in rd.uses]
     firsts = [family[0].rounds[0] for family in families]
@@ -277,8 +287,9 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
         "worker_steps_cut": sum(not s.completion.stopped for b in blocks for s in b.steps),
         "status": {s: sum(b.status == s for b in blocks) for s in (E.VERIFIED, E.FABRICATED, E.UNSUPPORTED, E.EMPTY)},
         "contribution_mean": mean_contribution,
-        "reading_vs_contribution": pearson([b.readings[-1] for b in shown], [b.contribution for b in shown]),
-        "reading_diff_abs": mean(abs(d) for d in luck.values()),
+        "reading_vs_contribution": pearson([b.readings[-1] for b in read], [b.contribution for b in read]),
+        "expected_vs_alone": pearson([ln.block.expected for ln in done], [ln.block.alone for ln in done]),
+        "alone_mean": mean(ln.block.alone for ln in done), "luck_abs": mean(abs(d) for d in luck.values()),
         "worker_scale": worker_scale, "planner_scale": planner_scale,
         "planner_credit_abs": [mean(abs(a) for _, t, a, _ in replies if t == i) for i in range(cfg.rounds)],
         "planner_samples": len(replies), "worker_samples": len(steps), "value_samples": len(value_samples),

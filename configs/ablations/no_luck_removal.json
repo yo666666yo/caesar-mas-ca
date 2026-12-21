@@ -1,0 +1,4 @@
+{
+  "_comment": "The Workers' luck stays in the Planner's score (beta = 0). It is still measured and logged.",
+  "subtract_luck": false
+}

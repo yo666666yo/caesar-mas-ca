@@ -64,6 +64,13 @@ READ_SECOND = (
     "team's answer."
 )
 
+# A second reading, taken once before a Worker starts and only used to take the Workers' luck out of the Planner's score. What
+# it predicts depends on nothing but the question and the subtask, so it does not mention the plan.
+READ_ALONE = (
+    "[Reading] Suppose the team answers the question from your final report alone, without any other report. Estimate how "
+    "likely its answer is to be correct."
+)
+
 # what the Planner is told about a first-round report that is not shown to it
 NOT_SHOWN = {E.FABRICATED: "discarded, because a quote in it does not occur in what the worker was shown",
              E.UNSUPPORTED: "discarded, because it quotes no evidence",

@@ -12,8 +12,8 @@ of the readings update the Worker model.
 
 Per update: P questions; for each the Planner writes G first-round plans, every plan is executed once, and every outcome is
 continued by B second-round plans (or DONE), each executed once (sampling). Then, with forward passes only
-(rolepo/credit.py): the team scores, the leave-one-out contribution of every report, the readings, the step-level Worker
-credit, and the credit of the Planner in each round. One clipped update on every reply of the Planner and every Worker step,
+(rolepo/credit.py): the team scores, the leave-one-out contribution of every report, its score on its own, the readings, the
+step-level Worker credit, and the credit of the Planner in each round. One clipped update on every reply of the Planner and every Worker step,
 plus the regression of the readings.
 
 Output: <out>/final_model/planner and <out>/final_model/worker. The Aggregator is not saved: it is the released model.
@@ -86,7 +86,7 @@ def sample_record(r):
             "answer": r.answer_text, "score": r.score,
             "rounds": [{"reply": str(rd.text), "plan": rd.lines, "uses": rd.uses, "done": rd.done, "meta": rd.meta,
                         "workers": [{"subtask": b.subtask, "status": b.status, "contribution": b.contribution,
-                                     "readings": b.readings, "advantages": b.advantages,
+                                     "alone": b.alone, "expected": b.expected, "readings": b.readings, "advantages": b.advantages,
                                      "steps": [[s.kind, s.completion, s.completion.stopped] for s in b.steps]}
                                     for b in rd.blocks]} for rd in r.rounds]}
 

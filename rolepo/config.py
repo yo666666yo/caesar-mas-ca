@@ -57,12 +57,12 @@ class Config:
     # ---- Planner credit --------------------------------------------------------------------------------------
     planner_credit: str = "state"  # state (plans of the same state) | shared (the team score of the trajectory)
     first_round_score: str = "final"  # final | stop (judge a first-round plan by the score right after the first round)
-    use_reading_correction: bool = True
+    subtract_luck: bool = True     # false: beta = 0, the Workers' luck is measured and logged but stays in the score
     beta_warmup: int = 8           # updates with beta = 0 before the first fit
     beta_window: int = 16          # past updates used for the least-squares fit of beta and for the drift check
     beta_max: float = 1.0
-    n_buckets: int = 4             # subtask types = quantile bins of the start reading
-    drift_z: float = 3.0           # a bucket has drifted when |mean reading difference| > z * standard error
+    n_buckets: int = 4             # subtask types = quantile bins of the expectation E_k (planner_ca.py)
+    drift_z: float = 3.0           # a bucket has drifted when |mean of S_k - E_k| > z * standard error
     drift_min_count: int = 48      # ... and it holds at least this many subtasks in the window
     beta_shrink: float = 0.5       # beta is multiplied by this while a bucket drifts
     # ---- inference -------------------------------------------------------------------------------------------

@@ -37,7 +37,7 @@
   "warmup_updates": 8,
   "planner_credit": "state",
   "first_round_score": "final",
-  "use_reading_correction": true,
+  "subtract_luck": true,
   "beta_warmup": 8,
   "beta_window": 16,
   "beta_max": 1.0,

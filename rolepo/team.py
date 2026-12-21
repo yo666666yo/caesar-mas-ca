@@ -53,6 +53,8 @@ class Block:
     # filled by the credit code
     readings: List[float] = field(default_factory=list)  # V[0..T]: before each step, then after the hand-off
     contribution: float = 0.0
+    alone: float = 0.0              # S_k: the team score when the Aggregator reads this report and nothing else
+    expected: float = 0.0           # E_k: what the Worker's model expects S_k to be before the Worker starts (raw reading)
     advantages: List[float] = field(default_factory=list)
 
     @property
@@ -328,6 +330,12 @@ def step_read_contexts(plans: Sequence[Sequence[str]], k: int, block: Block, cha
 def start_read_context(question: str, plans: Sequence[Sequence[str]], k: int, chat: ChatFn, cfg, source: str = "web") -> str:
     """Context of the start reading: before any tool call. Equal to step_read_contexts(...)[0]."""
     return chat(PR.worker_start_messages(question, plans[-1][k], cfg.worker_tool_calls, source) + [PR.read_message(plans, k)])
+
+
+def alone_read_context(question: str, subtask: str, chat: ChatFn, cfg, source: str = "web") -> str:
+    """Context of the reading that predicts what the report of this subtask will be worth on its own."""
+    return chat(PR.worker_start_messages(question, subtask, cfg.worker_tool_calls, source)
+                + [{"role": "user", "content": PR.READ_ALONE}])
 
 
 def handoff_read_context(question: str, plans: Sequence[Sequence[str]], k: int, block: Block, chat: ChatFn, cfg,

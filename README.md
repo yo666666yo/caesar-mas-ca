@@ -11,9 +11,10 @@ RolePO = role-decoupled policy optimization。团队是 Planner → 并行 Worke
 **现状（先读这一段）**
 
 - 没有跑过任何实验，仓库里没有任何结果数字。
-- 单测共 74 个，含依赖 torch 的 15 个，全部通过：`python -m unittest discover -s tests -t .`
+- 单测共 76 个，含依赖 torch 的 15 个，全部通过：`python -m unittest discover -s tests -t .`
 - 依赖 torch 的部分（`policy.py`、`train.py`、`evaluate.py`）只在 CPU 上用随机初始化的小模型跑通过：两轮训练、中断后续跑（和不中断的结果逐位相同）、评测，以及 `scripts/smoke.sh` 本身。**没有在 GPU 上、也没有用真正的 4B 权重跑过**，显存和耗时都没有实测，Tavily 和 DeepSeek 的真实请求也没有发过。所以拿到 A100 后请先跑第三节的冒烟测试，出错把报错发回来。
 - **2026-12-21 起是两轮版本，包名从 `caesar` 改成了 `rolepo`**，之前的命令都要换。单轮加换报告的旧版本在 commit `fcf383d`，它跑出来的主实验结果和现在的论文对不上，不要用。权重、数据和 BM25 索引没有变，不用重新下载，继续 source 原来那份 `paths.sh` 就行。
+- **扣 Worker 运气的算法在两轮版本之后又改过一次**（实现细节第 7 条）。如果已经用 commit `b83ec26` 开始训练，请 `git pull` 后换一个输出目录重新跑，不要从它的存档续跑。
 
 ## 一、方法和代码的对应
 
@@ -24,11 +25,11 @@ RolePO = role-decoupled policy optimization。团队是 Planner → 并行 Worke
 | 两轮流程、分叉、DONE、`(uses report N)` 标记 | `team.py: run_team, plan_first, plan_second` |
 | 团队成绩 = 冻结的 Aggregator 给参考答案的概率，只做前向 | `credit.py: Scorer` |
 | 第一轮计划和同题其他第一轮计划比，看续写之后的最终成绩；第二轮计划和同一份第一轮结果上的另一份续写比 | `planner_ca.py: plan_credits` |
-| 读数差：交卷后读数 − 开工前读数；校正成绩 = 最终成绩 − β·Σ读数差 | `planner_ca.py: planner_diff, first_round_parts` |
+| 扣掉 Worker 的运气：校正成绩 = 最终成绩 − β·Σ(单读分 − 预期单读分)。单读分（论文的 S_k）= Aggregator 只读这一份报告时给参考答案的概率，直接算；预期单读分（Ŝ_k）= Worker 模型在动手前的读数，要学 | `credit.py: alone_key` 和第 4 步，`team.py: alone_read_context`，`planner_ca.py: first_round_parts` |
 | β 用历史批次回归估计，两轮共用一个 | `planner_ca.py: BetaEstimator`（题内居中后的最小二乘，只用过去的批） |
-| 按子任务类型检查读数差均值，偏了就重新校准起点读数并调小 β | `planner_ca.py: BucketCalibrator`（类型 = 轮次 × 起点读数的分位数桶） |
+| 按子任务类型检查「单读分 − 预期」的均值，偏了就重新校准预期并调小 β | `planner_ca.py: BucketCalibrator`（类型 = 轮次 × 预期单读分的分位数桶） |
 | 留一贡献：拿掉报告后答对概率掉多少；第一轮的报告连同注明接着它做的第二轮报告一起拿掉 | `credit.py: left_out` 和第 1 步 |
-| 每步之前读数 = 两个保留 token 的 logit 之差，和 Worker 共用参数，不设 critic | `policy.py: read, _readout` |
+| 读数 = 两个保留 token 的 logit 之差，和 Worker 共用参数，不设 critic。Worker 的逐步 credit 用每步之前和交卷后的读数，它们预测的是留一贡献 | `policy.py: read, _readout` |
 | 读数看得到计划；Worker 行动只看原题和自己的子任务 | `prompts.py: read_message`，`team.py: step_read_contexts` |
 | 必须附原文，编造原文记最低分 | `evidence.py`，`worker_ca.py: worker_credit` |
 | 每步 credit 用 GAE，裁剪目标，一步内 token 共用 credit；「实际贡献 − 交卷后读数」按小权重计入 | `worker_ca.py: step_advantages`，`policy.py: update` |
@@ -41,13 +42,14 @@ RolePO = role-decoupled policy optimization。团队是 Planner → 并行 Worke
 3. **DONE 是一份普通的计划**，它的最终成绩就是第一轮结束时的成绩，和同一局面下继续派人的那份直接比。停不停、派几个 Worker，本身都不奖不罚。
 4. **第二轮的样本权重是 1/B。** 一条轨迹只有一个第一轮和一份续写，采样时每个第一轮接了 B 份，所以第二轮的 Planner 样本和 Worker 步都按 1/B 计。这样两轮的 Planner credit 合起来是最终成绩的无偏梯度，`tests/test_planner_ca.py` 在一个小问题上穷举所有结果核对过。
 5. **credit 只用整批的一个标准差缩放**，不按题、不按轮、不按组除。
-6. **读数是多做一次前向得到的。** 在 Worker 当前上下文后面拼一段「计划 + 你在第 k 行」，读完就丢，动作仍然从不带这段话的上下文生成。交卷后的读数用短上下文：题目、子任务、交上来的报告，不带搜索历史。
-7. **证据核查三种结果。** 报告里 `Evidence: "..."` 的引文都能在这个 Worker 看到过的检索结果里逐字找到，才交给 Aggregator 和 Planner。有引文对不上（编造）：报告丢弃，这个 Worker 的 credit 按贡献 −1、权重 1 计算。没有任何引文：报告丢弃，贡献记 0。被丢弃的报告交卷后读数直接取 0。读数的回归目标始终是实际贡献，所以 −1 的罚分不会进入读数，也不会进入 Planner 的校正成绩。
-8. **Aggregator 总是 greedy**，训练时也是，不给成绩带来额外的随机性。它的权重不更新，也不存进 `final_model`。
-9. **采样和更新用同一个分布**：去掉两个保留 token，除以温度，再做 top-k 截断（`policy.py: _sampling_logits`、`_top_k_mask`）。训练直接用采样时的原始 token，只有模型真的采样到结束符时才把它算进去；到长度上限被截断的输出不补结束符。第二步优化沿用采样时的 top-k 集合。
-10. **前 8 次更新是热身**：β = 0；Worker 的 λ 和 w 从 1 线性降到设定值（读数还没训练时用 C − V[t]，对任意读数都无偏）。
-11. **所有 Planner 都不开思考**，直接写计划，三组的写法和 token 上限一致。
-12. **没有换报告。** 第二轮的计划依赖第一轮的报告，兄弟计划之间换不了；第一轮单独换，离线验证也没过门槛。
+6. **Worker 的读数是多做一次前向得到的。** 在 Worker 当前上下文后面拼一段「计划 + 你在第 k 行」，读完就丢，动作仍然从不带这段话的上下文生成。交卷后的读数用短上下文：题目、子任务、交上来的报告，不带搜索历史。
+7. **扣运气的那一项和 Worker 的读数是两套。** 单读分由冻结的 Aggregator 直接算：只给它这一份报告，不写是第几轮的，算它给参考答案的概率；被丢弃的报告取没有任何报告时的成绩，不是 0。预期单读分是 Worker 模型动手前另读的一次（`prompts.py: READ_ALONE`），只看原题和子任务，回归目标就是单读分；不能拿逐步 credit 的起点读数代替，那个预测的是留一贡献。**`subtract_luck` 是手动开关**：`false` 时 β = 0，运气留在成绩里，两个分照样算、照样记，读数也照样训练，之后随时可以打开。要不要开，先看日志里的 `expected_vs_alone`（预期和实际单读分的相关）和 `calibration`：β 是拿单读分回归出来的，预期学得不好时 β 不会自己变小，这时 Planner 派得好的一部分功劳会被当成运气扣掉。
+8. **证据核查三种结果。** 报告里 `Evidence: "..."` 的引文都能在这个 Worker 看到过的检索结果里逐字找到，才交给 Aggregator 和 Planner。有引文对不上（编造）：报告丢弃，这个 Worker 的 credit 按贡献 −1、权重 1 计算。没有任何引文：报告丢弃，贡献记 0。被丢弃的报告交卷后读数直接取 0。读数的回归目标始终是实际贡献，所以 −1 的罚分不会进入读数，也不会进入 Planner 的校正成绩。
+9. **Aggregator 总是 greedy**，训练时也是，不给成绩带来额外的随机性。它的权重不更新，也不存进 `final_model`。
+10. **采样和更新用同一个分布**：去掉两个保留 token，除以温度，再做 top-k 截断（`policy.py: _sampling_logits`、`_top_k_mask`）。训练直接用采样时的原始 token，只有模型真的采样到结束符时才把它算进去；到长度上限被截断的输出不补结束符。第二步优化沿用采样时的 top-k 集合。
+11. **前 8 次更新是热身**：β = 0；Worker 的 λ 和 w 从 1 线性降到设定值（读数还没训练时用 C − V[t]，对任意读数都无偏）。
+12. **所有 Planner 都不开思考**，直接写计划，三组的写法和 token 上限一致。
+13. **没有换报告。** 第二轮的计划依赖第一轮的报告，兄弟计划之间换不了；第一轮单独换，离线验证也没过门槛。
 
 设计稿没写、实现时定下来的三处：两轮的分桶校准分开做（第 1 张表），因为 Planner 在第二轮可以选 DONE，这一轮读数的整体偏差会直接影响它停不停；第二轮样本的权重 1/B（第 4 条）；Planner 在第一轮的 prompt 里就知道后面可能还有一轮，可以先查后面要用的东西。
 
@@ -58,7 +60,7 @@ RolePO = role-decoupled policy optimization。团队是 Planner → 并行 Worke
 ```bash
 git clone https://github.com/yo666666yo/caesar-mas-ca.git && cd caesar-mas-ca
 pip install -r requirements.txt
-python -m unittest discover -s tests -t .          # 74 个单测，十几秒，不下载东西
+python -m unittest discover -s tests -t .          # 76 个单测，十几秒，不下载东西
 
 huggingface-cli login                              # 只有 GAIA 需要，先在它的页面上同意条款
 python scripts/download_assets.py --root /data/rolepo
@@ -123,7 +125,7 @@ Aggregator 默认用 `--worker-model` 那份权重另外加载一份，要换就
 - 训练用 BrowseComp-Plus 的 747 道训练题和本地 BM25。83 道测试题每 30 次更新用规则判分看一次（`dev.jsonl`），只是监控，不用来挑 checkpoint。
 - 消融：`NAME=no_branching EXTRA="--config configs/ablations/no_branching.json" bash scripts/run_train.sh 1 "1 2 3"`，配置见第七节。
 
-每条曲线的输出在 `runs/<name>_s<seed>/`：`config.json`、`log.jsonl`（每次更新的最终成绩和第一轮成绩、DONE 比例、β、分桶校准、报告的核查结果、读数和实际贡献的相关、token 和耗时）、`dev.jsonl`、`samples.jsonl`（每 5 次更新存一份第一轮计划和它的两份续写，含每一步的读数和 credit）、`final_model/planner` 和 `final_model/worker`。
+每条曲线的输出在 `runs/<name>_s<seed>/`：`config.json`、`log.jsonl`（每次更新的最终成绩和第一轮成绩、DONE 比例、β、分桶校准、报告的核查结果、读数和实际贡献的相关、预期和实际单读分的相关、token 和耗时）、`dev.jsonl`、`samples.jsonl`（每 5 次更新存一份第一轮计划和它的两份续写，含每一步的读数和 credit）、`final_model/planner` 和 `final_model/worker`。
 
 ## 五、评测（主实验三组）
 
@@ -183,8 +185,9 @@ bash scripts/run_eval.sh 0        # 3 个系统 × 2 个基准 ×（按计划执
 | 裁剪 ε，每批的优化步数 | `clip_eps`、`ppo_epochs` | 0.2、2 |
 | 读数回归的损失权重 | `value_coef` | 0.5 |
 | 读数用的两个保留 token | `readout_plus`、`readout_minus` | `<\|box_start\|>`、`<\|box_end\|>` |
+| 要不要从 Planner 的成绩里扣 Worker 的运气 | `subtract_luck` | 扣（`false` 即 β = 0） |
 | β 的热身 / 回归窗口 / 上限 | `beta_warmup`、`beta_window`、`beta_max` | 8 次更新 / 16 次更新 / 1 |
-| 每轮的分桶数（按起点读数的分位数） | `n_buckets` | 4 |
+| 每轮的分桶数（按预期单读分的分位数） | `n_buckets` | 4 |
 | 判定漂移的门槛 | `drift_z`、`drift_min_count` | 均值超过 3 个标准误，且桶内至少 48 条子任务 |
 | 漂移时 β 的缩小系数 | `beta_shrink` | 0.5 |
 | λ、w 的热身 | `warmup_updates` | 8 次更新 |
@@ -207,7 +210,7 @@ bash scripts/run_eval.sh 0        # 3 个系统 × 2 个基准 ×（按计划执
 |---|---|
 | `shared_reward.json` | 两轮的 Planner 和 Worker 的每一步都拿同一个团队分（MATPO、WideSeek-R1 的做法） |
 | `report_level.json` | Planner 拿团队分；Worker 每份报告一个留一贡献，各步共用（SHARP 的粒度） |
-| `no_reading_correction.json` | Planner 不扣读数差（β = 0） |
+| `no_luck_removal.json` | 不扣 Worker 的运气（β = 0，仍然计算和记录） |
 | `no_bucket_calibration.json` | 不做分桶校准 |
 | `first_round_stop.json` | 第一轮计划只看第一轮结束时的成绩 |
 | `no_branching.json` | 不分叉：G = 8，每份只接一份续写，第二轮计划和「停在第一轮」比 |
@@ -221,8 +224,8 @@ bash scripts/run_eval.sh 0        # 3 个系统 × 2 个基准 ×（按计划执
 
 每题最多执行 G×4 + G×B×4 = 48 次 Worker。credit 只多前向，不生成、不重跑搜索、不调判分模型：
 
-- 团队成绩：每份第一轮结果 1 次、每条轨迹的最终报告集合 1 次 Aggregator 前向；留一贡献：每条轨迹里每份通过核查的报告 1 次。相同的报告集合只算一次。
-- 读数：每个 Worker 每步 1 次，交卷后 1 次。
+- 团队成绩：每份第一轮结果 1 次、每条轨迹的最终报告集合 1 次 Aggregator 前向；留一贡献：每条轨迹里每份通过核查的报告 1 次；单读分：每份通过核查的报告 1 次。相同的报告集合只算一次。
+- 读数：每个 Worker 动手前读一次预期单读分，每步之前和交卷后各读 1 次。
 
 `log.jsonl` 里的 `workers_run`、`aggregator_passes`、`sec_credit` 记录实际数量和耗时。还没有实测，跑完冒烟测试后请把 `sec_generate`、`sec_credit`、`sec_update` 发回来。
 
@@ -235,9 +238,9 @@ bash scripts/run_eval.sh 0        # 3 个系统 × 2 个基准 ×（按计划执
 ```text
 rolepo/
   team.py         两轮 Planner → Workers → Aggregator 的编排、分叉和轨迹记录
-  planner_ca.py   Planner credit：同一局面内比较、读数差校正、β、分桶校准（纯 Python）
+  planner_ca.py   Planner credit：同一局面内比较、扣 Worker 的运气、β、分桶校准（纯 Python）
   worker_ca.py    Worker credit：读数变化上的 GAE、读数的回归目标（纯 Python）
-  credit.py       从执行完的轨迹到训练样本：团队成绩、留一贡献、读数、两种 credit
+  credit.py       从执行完的轨迹到训练样本：团队成绩、留一贡献、单读分、读数、两种 credit
   evidence.py     报告引文的逐字核查
   prompts.py      三个角色的 prompt、第二轮的对话和读数用的那段话
   policy.py       模型：生成、前向打分、读数、裁剪目标的更新（torch）
@@ -246,5 +249,5 @@ rolepo/
   config.py       全部超参
 configs/          default.json 和消融配置
 scripts/          download_assets.py、smoke.sh、run_train.sh、run_eval.sh、prepare_browsecomp.py、collect_results.py
-tests/            CPU 单测（74 个，其中 15 个需要 torch）
+tests/            CPU 单测（76 个，其中 15 个需要 torch）
 ```
