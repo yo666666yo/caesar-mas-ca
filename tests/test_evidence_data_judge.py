@@ -210,7 +210,7 @@ class WebServiceTest(unittest.TestCase):
         self.replies = {str(i): [500] * 6 for i in range(30)}
         with self.assertRaises(self.tools.ServiceError):
             self.web(workers=1).search([str(i) for i in range(30)], 3)
-        self.assertLess(len(set(self.sent)), 23)
+        self.assertEqual(len(set(self.sent) - {"a"}), 20)
 
     def test_the_limit_counts_all_programs_that_share_the_cache(self):
         self.web().search(["a", "b"], 3)

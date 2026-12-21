@@ -56,16 +56,23 @@ class TavilyTools:
         self.cache.mkdir(parents=True, exist_ok=True)
         self.timeout, self.retries, self.workers, self.search_depth = timeout, retries, workers, search_depth
         self.stats = {"search_requests": 0, "open_requests": 0, "cache_hits": 0, "failures": 0}
-        self.max_requests, self.answers, self.failed_in_a_row = max_requests, self._count(), 0
+        self.max_requests, self.answers, self.failed_in_a_row, self.stopped = max_requests, self._count(), 0, ""
 
     def _count(self) -> int:
         return sum(e.name.endswith(".json") for e in os.scandir(self.cache))
 
+    def _stop(self, why: str) -> None:
+        """No more requests, also not by the threads that are still running."""
+        self.stopped = why
+        raise ServiceError(why)
+
     def _check_limit(self) -> None:
+        if self.stopped:
+            self._stop(self.stopped)
         if self.max_requests and self.answers % 100 == 0:
             self.answers = self._count()                        # other programs may have added some
         if self.max_requests and self.answers >= self.max_requests:
-            raise ServiceError("the limit of {} web requests is reached (--max-requests)".format(self.max_requests))
+            self._stop("the limit of {} web requests is reached (--max-requests)".format(self.max_requests))
 
     def _cached(self, kind: str, arg, fetch, nothing):
         name = hashlib.sha256(json.dumps(["tavily", kind, arg]).encode()).hexdigest()
@@ -82,7 +89,7 @@ class TavilyTools:
             except urllib.error.HTTPError as exc:
                 error = "HTTP {}".format(exc.code)
                 if exc.code in TAVILY_REFUSES:
-                    raise ServiceError("Tavily: {} (HTTP {})".format(TAVILY_REFUSES[exc.code], exc.code)) from None
+                    self._stop("Tavily: {} (HTTP {})".format(TAVILY_REFUSES[exc.code], exc.code))
                 if exc.code in (400, 404, 422):                 # this query or address is not accepted, now or later
                     break
                 after = (exc.headers or {}).get("Retry-After") or ""
@@ -101,7 +108,7 @@ class TavilyTools:
         self.stats["failures"] += 1                             # a single failure behaves like an empty result
         self.failed_in_a_row += 1
         if self.failed_in_a_row >= 20:
-            raise ServiceError("Tavily: {} requests in a row failed, the last one with {}".format(self.failed_in_a_row, error))
+            self._stop("Tavily: {} requests in a row failed, the last one with {}".format(self.failed_in_a_row, error))
         return nothing
 
     def _search_one(self, query: str, k: int) -> List[Dict]:
