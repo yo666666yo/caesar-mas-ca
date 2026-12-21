@@ -11,8 +11,8 @@
 **现状**
 
 - 没有跑过任何实验，仓库里没有任何结果数字。
-- 单测共 112 个，含依赖 torch 的 23 个，全部通过。
-- 完整流程（训练、断点续跑、评测、冒烟脚本）只在 CPU 上用随机初始化的小模型跑通过。**没有在 GPU 上、也没有用真正的 4B 权重跑过**，显存和耗时都没有实测，DeepSeek 的搜索和判分只确认过接口在、错的 key 会被拒绝，没有用真的 key 搜过。所以下面的脚本会先跑单测和冒烟测试，出错请把报错发回来。
+- 单测共 114 个，含依赖 torch 的 23 个，全部通过。
+- 完整流程（训练、断点续跑、评测、冒烟脚本）只在 CPU 上用随机初始化的小模型跑通过。**没有在 GPU 上、也没有用真正的 4B 权重跑过**，显存和耗时都没有实测，DeepSeek 的搜索、打开网页和判分已经用真的 key 单独试过，都正常。所以下面的脚本会先跑单测和冒烟测试，出错请把报错发回来。
 - **之前拉过代码的请先 `git pull`**。2026-12-21 起包名是 `rolemas`，团队从最多 2 轮放开到 20 轮，Worker 从最多 5 步放开到 20 步，两种 credit 的算法也跟着改过。用更早的 commit 训练出来的结果和现在的论文对不上，也不能从它的存档续跑。以前下载的权重、数据和 BM25 索引都还能用，只多一个 61 GB 的模型（见第 2 步）。
 
 ## 一、跑主实验
@@ -141,7 +141,7 @@ nohup bash scripts/run_main.sh 0 > main.log 2>&1 &         # 0 是卡号；有�
 ### 冒烟测试
 
 ```bash
-python -m unittest discover -s tests -t .          # 112 个单测，十几秒，不下载东西
+python -m unittest discover -s tests -t .          # 114 个单测，十几秒，不下载东西
 bash scripts/smoke.sh 0
 ```
 
@@ -261,7 +261,7 @@ bash scripts/run_eval.sh 0        # 3 个系统 × 2 个基准 ×（按计划执
 | GAIA 子集 | — | validation 无附件题，127 题，联网搜索 |
 | BrowseComp 子集 | `--n`、`--subset-seed` | 300 题，种子 2027，先排除训练题 |
 | 判分 | — | DeepSeek（`deepseek-v4-pro`），BrowseComp 官方 grader 模板 |
-| 搜索（评测） | `--search` | DeepSeek 的 [Search 和 Fetch 接口](https://api-docs.deepseek.com/guides/search/)；每条结果显示网页里和 query 重合词最多的 120 词，和训练语料的显示方式一样 |
+| 搜索（评测） | `--search` | DeepSeek 的 [Search 和 Fetch 接口](https://api-docs.deepseek.com/guides/search/)；每条结果显示接口按 query 从网页里摘出的原文句子，最多 120 词 |
 
 这些值是按已有 baseline 的设置和常用值定的，没有调过。要改用 `--set key=value` 或 `--config`。
 
@@ -319,5 +319,5 @@ rolemas/
 configs/          default.json 和消融配置
 scripts/          run_main.sh（主实验一条命令）、run_baselines.sh（只跑两个 baseline）、download_assets.py、smoke.sh、planner_check.sh、run_train.sh、
                   run_eval.sh、compare_planners.py、collect_results.py、prepare_browsecomp.py
-tests/            CPU 单测（112 个，其中 23 个需要 torch）
+tests/            CPU 单测（114 个，其中 23 个需要 torch）
 ```

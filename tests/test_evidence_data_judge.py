@@ -242,25 +242,34 @@ class DeepSeekTest(WebServices, unittest.TestCase):
     def answer(self, q, search):
         if not search:
             return {"title": q, "content": "page " + q}
-        hit = {"url": "http://" + q, "title": q, "snippet": "short", "summary": "a longer summary", "content": self.content}
+        hit = {"url": "http://" + q + "#2", "title": q, "snippet": "short", "summary": "[Sentences](http://z) about " + q, "content": self.content}
         return {"results": [] if self.empty else [hit]}
 
-    def test_a_hit_shows_the_passage_that_fits_and_its_page_can_be_opened(self):
-        self.content = "![logo](x.png) [Start](http://home) " + "filler " * 300 + "Nolan was [born](http://b) in London. " + "more " * 300
+    def test_a_hit_shows_sentences_for_the_query_and_can_be_opened(self):
+        self.content = "![logo](x.png) [Start](http://home) of a page"
         web = self.web()
-        text = web.search(["where was nolan born"], 3)[0][0]["text"]
-        self.assertIn("Nolan was born in London.", text)
-        self.assertEqual(len(text.split()), 120)
-        self.assertEqual(web.open(["http://where was nolan born"], 3), ["Start filler filler"])
-        self.assertEqual(len(self.sent), 1)                             # the page came with the hit
-        self.content = ""
-        self.assertEqual(web.search(["no text"], 3)[0][0]["text"], "a longer summary")
+        self.assertEqual(web.search(["nolan"], 3)[0], [{"docid": "http://nolan#2", "title": "nolan", "text": "Sentences about nolan"}])
+        for url in ("http://nolan#2", "http://nolan"):
+            self.assertEqual(web.open([url], 3), ["Start of a"])
+        self.assertEqual(len(self.sent), 1)                             # the text of the page came with the hit
 
-    def test_a_page_that_cannot_be_read_is_asked_for_once(self):
-        self.replies = {"http://x": [404], "http://y": [403]}
+    def test_copies_of_a_page_and_texts_without_spaces_do_not_push_out_the_other_hits(self):
+        texts = ["one", "one", "\u4e2d" * 5000, "two", "three"]
+        self.answer = lambda q, search: {"results": [{"url": "http://{}".format(i), "content": t} for i, t in enumerate(texts)]}
+        self.assertEqual([(h["docid"], len(h["text"])) for h in self.web().search(["q"], 3)[0]], [("http://0", 3), ("http://2", 200), ("http://3", 3)])
+        words = "word " * 120
+        self.assertEqual(self.tools.shorten(words), words)
+        self.assertEqual(len(self.tools.shorten("1234567890 " * 120)), 214)
+
+    def test_a_page_that_the_service_cannot_fetch_is_looked_up(self):
+        nolan, other = "http://en.wikipedia.org/wiki/Christopher%20Nolan#1", "https://en.wikipedia.org/wiki/Nolan"
+        self.answer = lambda q, search: {"results": [{"url": u, "content": "text of " + u} for u in (other, nolan)]}
+        url = "https://en.m.wikipedia.org/wiki/Christopher_Nolan"
+        self.replies = {url: [404], "http://x/y": [403]}
         for _ in range(2):
-            self.assertEqual(self.web().open(["http://x", "http://y"], 5), [None, None])
-        self.assertEqual((sorted(self.sent), self.waited), (["http://x", "http://y"], []))
+            self.assertEqual(self.web().open([url, "http://x/y"], 9), ["text of " + nolan, None])
+        self.assertEqual(sorted(self.sent), sorted([url, "site:en.wikipedia.org Christopher Nolan", "http://x/y", "site:x y"]))
+        self.assertEqual(self.waited, [])
 
     def test_answers_in_another_format_stop_the_program(self):
         self.answer = lambda q, search: {"data": []}
@@ -296,13 +305,24 @@ class JudgeServiceTest(unittest.TestCase):
             return patch.object(J.urllib.request, "urlopen", urlopen)
         import contextlib
         item = [{"question": "q", "response": "r", "answer": "a"}]
-        for codes, want, n in (((), [True], 1), ((503, 429), [True], 3), ((400,), [None], 1)):
+        for codes, want, n in (((), [True], 1), ((503, 429), [True], 3), ((400,) * 5, [None], 5)):
             asked.clear()
             with answer(*codes):
                 self.assertEqual((judge.grade(item), len(asked)), (want, n))
         for codes in ((402,), (500,) * 6):
             with answer(*codes), self.assertRaises(self.tools.ServiceError):
                 judge.check()
+
+    def test_a_reply_without_a_verdict_is_asked_for_again(self):
+        from unittest.mock import patch
+
+        items = [{"question": q, "response": q, "answer": q} for q in ("London", "Paris", "Rome")]
+        replies = {"London": ["London", "correct: yes"], "Paris": ["correct: no"], "Rome": ["Rome"] * 5}
+        judge = J.LLMJudge(key_env="ROLEMAS_TEST_KEY")
+        with patch.object(J.LLMJudge, "_one", lambda j, prompt: replies[next(q for q in replies if q in prompt)].pop(0)):
+            self.assertEqual(judge.grade(items), [True, False, None])
+        self.assertEqual((judge.stats["unparsed"], sum(map(len, replies.values()))), (1, 0))
+        self.assertEqual(judge.grade([]), [])
 
 
 class AccuracyByRoundTest(unittest.TestCase):

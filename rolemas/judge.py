@@ -47,6 +47,8 @@ correct: Answer 'yes' if extracted_final_answer matches the [correct_answer] giv
 
 confidence: The extracted confidence score between 0% and 100% from [response]. Put 100 if there is no confidence score available."""
 
+REMINDER = "\n\nWrite all four fields. The line \"correct: yes\" or \"correct: no\" must not be missing."
+
 
 # ---- string rules -------------------------------------------------------------------------------------------------
 def normalize(text: str) -> str:
@@ -154,12 +156,17 @@ class LLMJudge:
         self._one("Reply with the word yes.")
 
     def grade(self, items: Sequence[Dict]) -> List[Optional[bool]]:
-        """items: {"question", "response", "answer"}. Returns True / False, or None when the reply cannot be read
-        (counted, and scored as wrong by the caller)."""
+        """items: {"question", "response", "answer"}. Returns True / False, or None when no reply can be read (counted, and scored
+        as wrong by the caller). When the response is just the right answer, DeepSeek sometimes repeats it and gives no verdict, so
+        an unreadable reply is asked for again."""
         prompts = [GRADER_TEMPLATE.format(question=x["question"], response=x["response"], correct_answer=x["answer"])
                    for x in items]
-        with ThreadPoolExecutor(self.workers) as ex:
-            replies = list(ex.map(self._one, prompts))
-        out = [parse_correct(r) for r in replies]
-        self.stats["unparsed"] += sum(o is None for o in out)
+        out: List[Optional[bool]] = [None] * len(prompts)
+        for attempt in range(5):
+            todo = [i for i, verdict in enumerate(out) if verdict is None]
+            with ThreadPoolExecutor(self.workers) as ex:
+                replies = list(ex.map(self._one, [prompts[i] + (REMINDER if attempt else "") for i in todo]))
+            for i, reply in zip(todo, replies):
+                out[i] = parse_correct(reply)
+        self.stats["unparsed"] += sum(verdict is None for verdict in out)
         return out

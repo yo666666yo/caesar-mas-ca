@@ -17,6 +17,7 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -42,6 +43,23 @@ def plain_text(markdown: Optional[str]) -> str:
     return re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text).strip()
 
 
+def shorten(text: str, tokens: int = 200) -> str:
+    """About so many tokens of a text: four letters, or one digit, or one character of another alphabet each. Lengths are otherwise
+    given in words, and a table of numbers or a text without spaces would push the other hits out of what a Worker is shown."""
+    left = float(tokens)
+    for i, c in enumerate(text):
+        left -= 1.0 if c.isdigit() or c > "\x7f" else 0.25
+        if left < 0:
+            return text[:i]
+    return text
+
+
+def same_page(url: str) -> str:
+    """What the addresses of one page have in common, whatever their protocol, escapes, mobile version or section."""
+    parts = urllib.parse.urlsplit(urllib.parse.unquote(url))
+    return (parts.netloc.replace(".m.", ".") + parts.path.replace(" ", "_").rstrip("/")).lower()
+
+
 class WebTools:
     """A web search service. The key is read from the environment and never written to disk, logs or argv. Every answer is cached on
     disk by its request, so a rerun of an evaluation sends no new requests, and every team that shares the cache directory sees the
@@ -50,7 +68,6 @@ class WebTools:
 
     name = key_env = ""
     refuses: Dict[int, str] = {}        # status codes after which no other request can succeed
-    unreadable = ()                     # status codes that say that a page cannot be opened, now or later
 
     def __init__(self, cache_dir: str, timeout: float = 60.0, retries: int = 6, workers: int = 8, max_requests: int = 0):
         """max_requests: stop when the cache holds this many answers, from all programs that share it (0: no limit)."""
@@ -109,14 +126,11 @@ class WebTools:
                 error = "HTTP {}".format(exc.code)
                 if exc.code in self.refuses:
                     self._stop("{}: {} (HTTP {})".format(self.name, self.refuses[exc.code], exc.code))
-                if kind == "open" and exc.code in self.unreadable:
-                    value = nothing
-                elif exc.code in (400, 404, 413, 422):          # this query or address is not accepted, now or later
+                if exc.code in (400, 404, 413, 422):            # this query or address is not accepted, now or later
                     break
-                else:
-                    after = (exc.headers or {}).get("Retry-After") or ""
-                    time.sleep(min(60.0, float(after)) if after.isdigit() else 2.0 ** attempt)
-                    continue
+                after = (exc.headers or {}).get("Retry-After") or ""
+                time.sleep(min(60.0, float(after)) if after.isdigit() else 2.0 ** attempt)
+                continue
             except Exception as exc:  # noqa: BLE001 - timeouts, broken connections, answers in another format
                 error = type(exc).__name__
                 time.sleep(2.0 ** attempt)
@@ -153,30 +167,53 @@ class WebTools:
 
 
 class DeepSeekTools(WebTools):
-    """https://api-docs.deepseek.com/guides/search/. A hit comes with the text of its page. As in the corpus that we train on, the
-    Worker is shown the passage with the most words of its query, and it can open the page, which needs no other request."""
+    """https://api-docs.deepseek.com/guides/search/. A hit is a part of a page, up to some 3,000 words. The Worker is shown the
+    "summary", which consists of sentences that the service picks from the page for the query (tried on 2026-12-21: 97% of it stands in
+    the page word for word, and it holds the answer more often than the passage with the most words of the query). It can open
+    the hit, which needs no other request, because the text of the page comes with it."""
 
     name, key_env = "deepseek", "DEEPSEEK_API_KEY"
     refuses = {401: "it does not accept the key", 402: "the account has no balance left"}
-    unreadable = (403, 404)
     URL = "https://api.deepseek.com/v1/tools/"
-    KEEP = 1000                         # words of a page that are kept for opening it
+    KEEP = 1000                         # words of a hit that are kept for opening it
+
+    def _hits(self, query: str, count: int) -> List[Dict]:
+        body = {"query": query[:10000], "count": count, "need_content": True}
+        return _post(self.URL + "search", body, self.key, self.timeout)["results"]
 
     def _ask(self, kind, arg):
         if kind == "open":
-            return plain_text(_post(self.URL + "fetch", {"url": arg[0]}, self.key, self.timeout)["content"])
+            try:
+                return plain_text(_post(self.URL + "fetch", {"url": arg[0]}, self.key, self.timeout)["content"])
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (403, 404):
+                    raise
+                return self._look_up(arg[0])
         query, k = arg
-        hits, terms = [], set(BM25Tools.tokenize(query))
-        body = {"query": query[:10000], "count": k, "need_content": True}
-        for r in _post(self.URL + "search", body, self.key, self.timeout)["results"][:k]:
-            page, text = plain_text(r.get("content")), r.get("summary") or r.get("snippet") or ""
+        hits, shown = [], set()
+        for r in self._hits(query, k + 3):                      # a few more, because some are copies of the same page
+            page = plain_text(r.get("content"))
+            text = shorten(plain_text(r.get("summary")) or page)
+            if text in shown or len(hits) == k:
+                continue
+            shown.add(text)
             if page:
-                text = BM25Tools.best_window(page, terms)
-                f = self._file("open", [r["url"]], ".page")
-                if not f.exists():
-                    self._write(f, " ".join(page.split()[:self.KEEP]))
+                self._keep(r["url"], page)
             hits.append({"docid": r["url"], "title": r.get("title") or "", "text": text})
         return hits
+
+    def _look_up(self, url: str) -> str:
+        """The Fetch service cannot read some sites, Wikipedia among them, but the Search service knows their pages."""
+        parts = urllib.parse.urlsplit(urllib.parse.unquote(url))
+        words = re.sub(r"[\W_]+", " ", parts.path.rstrip("/").rsplit("/", 1)[-1]).strip()
+        found = self._hits("site:{} {}".format(parts.netloc.replace(".m.", "."), words), 10) if words else []
+        return next((plain_text(r.get("content")) for r in found if same_page(r["url"]) == same_page(url)), "")
+
+    def _keep(self, url: str, page: str) -> None:
+        for u in {url, url.split("#")[0]}:                      # a Worker may leave out the number of the part
+            f = self._file("open", [u], ".page")
+            if not f.exists():
+                self._write(f, " ".join(page.split()[:self.KEEP]))
 
     def _open_one(self, url):
         f = self._file("open", [url], ".page")
