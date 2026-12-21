@@ -4,6 +4,8 @@
 # The Planner starts from $WIDESEEK, the Workers from $MODEL; the frozen Aggregator is a second copy of $MODEL.
 # Optional: NAME (run name prefix, default rolemas), EXTRA (more rolemas.train arguments, e.g. an ablation config:
 #   NAME=no_branching EXTRA="--config configs/ablations/no_branching.json" bash scripts/run_train.sh 1 "1 2 3")
+echo "The Planner is now SearchSwarm-30B-A3B. Its training is being connected; in this commit only scripts/run_baselines.sh works." >&2
+exit 1
 set -u
 . "$(dirname "$0")/env.sh"
 need WIDESEEK MODEL BCP INDEX

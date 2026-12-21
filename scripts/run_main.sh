@@ -12,6 +12,8 @@
 #
 # Optional: SEED (default 1), PLANNER_CHECK=0 (leave out part 2, or go on in spite of its result), TRAIN_ONLY=1 (stop after 3, no
 # key needed), EXTRA (settings for all parts, for example EXTRA="--set gen_tokens=60000" on a GPU with less than 80 GB).
+echo "The Planner is now SearchSwarm-30B-A3B. Its training is being connected; in this commit only scripts/run_baselines.sh works." >&2
+exit 1
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/env.sh"

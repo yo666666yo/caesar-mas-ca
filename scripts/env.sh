@@ -1,7 +1,6 @@
 # Sourced by the other scripts. Paths come from the environment; nothing here is secret.
 #   MODEL     Qwen3-4B-Instruct-2507: the Workers start from it, and it is the frozen Aggregator of every team
-#   WIDESEEK  WideSeek-R1-4b: the Planner starts from it
-#   SWARM     SearchSwarm-30B-A3B: only for the comparison of Planners (planner_check.sh)
+#   SWARM     SearchSwarm-30B-A3B: the Planner starts from it
 #   BCP       BrowseComp-Plus directory (echo_bcp_{train,test}.parquet, corpus/)
 #   INDEX     BM25 index directory (built with: python -m rolemas.tools build --corpus $BCP/corpus --out $INDEX)
 #   RUNS      output directory of training runs            (default: ./runs)

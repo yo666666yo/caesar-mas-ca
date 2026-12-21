@@ -6,7 +6,7 @@
 
 The teams of the main table (scripts/run_eval.sh runs all of them, with the same protocol, prompts and limits):
     Qwen3-4B    planner Qwen3-4B              workers Qwen3-4B
-    WideSeek    planner WideSeek-R1-4b        workers Qwen3-4B            where our training starts
+    SearchSwarm planner SearchSwarm-30B-A3B   workers Qwen3-4B            where our training starts
     RoleMAS      planner final_model/planner   workers final_model/worker  the same team after our training
 
     # GAIA validation, questions without attachments, live web search and judge by DeepSeek
@@ -31,8 +31,6 @@ Modes
 The key is read from the environment (DEEPSEEK_API_KEY, with --search tavily also TAVILY_API_KEY); it is never an argument.
 Decoding is greedy; --samples n adds n sampled runs per question (avg@n, pass@n). The team answers after every round; its answers
 after rounds 1, 2, 4 and 8 are graded too, which shows what the accuracy would be with fewer rounds (accuracy_after_round).
-
-    --bench planner_check   200 fixed training questions of BrowseComp-Plus: compares Planners before one of them is trained
 """
 from __future__ import annotations
 
@@ -63,13 +61,10 @@ def load_bench(args):
             exclude = [r["question"] for r in D.load_bcp_split(args.exclude_train, "train")]
         elif args.exclude_train_jsonl:
             exclude = [r["question"] for r in D.load_jsonl(args.exclude_train_jsonl)]
-        n = args.n or 300
-        subset = args.subset or os.path.join("data", "browsecomp_eval{}_seed{}.json".format(n, args.subset_seed))
-        return D.browsecomp_subset(args.data, subset, n=n, seed=args.subset_seed, exclude_questions=exclude)
+        subset = args.subset or os.path.join("data", "browsecomp_eval{}_seed{}.json".format(args.n, args.subset_seed))
+        return D.browsecomp_subset(args.data, subset, n=args.n, seed=args.subset_seed, exclude_questions=exclude)
     if args.bench == "bcp":
         return D.load_bcp_split(args.data, "test")
-    if args.bench == "planner_check":
-        return D.fixed_sample(D.load_bcp_split(args.data, "train"), args.n or 200, args.subset_seed)
     return D.load_jsonl(args.data)
 
 
@@ -173,7 +168,7 @@ def after_rounds(rollouts, final, match, judge, limit):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--bench", required=True, choices=["gaia", "browsecomp", "bcp", "planner_check", "jsonl"])
+    ap.add_argument("--bench", required=True, choices=["gaia", "browsecomp", "bcp", "jsonl"])
     ap.add_argument("--data", required=True)
     ap.add_argument("--planner-model", required=True)
     ap.add_argument("--worker-model", required=True)
@@ -190,7 +185,7 @@ def main():
     ap.add_argument("--judge-model", default=J.DEEPSEEK_MODEL)
     ap.add_argument("--judge-key-env", default=J.DEEPSEEK_KEY_ENV)
     ap.add_argument("--all-gaia", action="store_true", help="include questions with attached files (not readable)")
-    ap.add_argument("--n", type=int, default=0, help="size of the fixed subset (BrowseComp 300, planner_check 200)")
+    ap.add_argument("--n", type=int, default=300, help="BrowseComp: size of the fixed subset")
     ap.add_argument("--subset-seed", type=int, default=2027, help="BrowseComp: seed of the subset")
     ap.add_argument("--subset", default="", help="BrowseComp: file with the saved subset (created on first use)")
     ap.add_argument("--exclude-train", default="", help="BrowseComp-Plus directory whose train questions are excluded")

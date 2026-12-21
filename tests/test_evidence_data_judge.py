@@ -349,48 +349,6 @@ class AccuracyByRoundTest(unittest.TestCase):
         self.assertEqual(list(evaluate.after_rounds(rollouts, final, J.rule_match, None, 2)), [1, 2])
 
 
-class PlannerCheckTest(unittest.TestCase):
-    def test_the_same_questions_on_every_machine(self):
-        rows = [{"qid": str(i)} for i in range(50)]
-        got = D.fixed_sample(rows, 10)
-        self.assertEqual(len(got), 10)
-        self.assertEqual({r["qid"] for r in got}, {r["qid"] for r in D.fixed_sample(rows[::-1], 10)})
-        self.assertNotEqual(got, D.fixed_sample(rows, 10, seed=1))
-
-    def test_the_comparison_of_planners(self):
-        import contextlib
-        import importlib.util
-        import io
-        import sys
-        from unittest.mock import patch
-
-        spec = importlib.util.spec_from_file_location("compare_planners", os.path.join(ROOT, "scripts", "compare_planners.py"))
-        script = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(script)
-        with tempfile.TemporaryDirectory() as d:
-            def result(name, right):
-                os.makedirs(os.path.join(d, "planner_" + name), exist_ok=True)
-                with open(os.path.join(d, "planner_" + name, "result.json"), "w") as f:
-                    json.dump({"greedy_accuracy": right / 100, "greedy_accuracy_after_round": {"1": 0.1, "20": right / 100},
-                               "greedy_rounds": {"mean": 3.0}, "greedy_cost": {"workers_run_per_question": 7.0}}, f)
-                with open(os.path.join(d, "planner_" + name, "per_question.json"), "w") as f:
-                    json.dump({str(q): {"greedy": [float(q < right)]} for q in range(100)}, f)
-
-            def run():
-                out = io.StringIO()
-                with patch.object(sys, "argv", ["x", d]), contextlib.redirect_stdout(out):
-                    return script.main(), out.getvalue()
-            result("qwen3", 20)
-            result("wideseek", 25)
-            self.assertEqual(run()[0], 0)                       # the large one is still missing
-            result("swarm", 32)
-            code, text = run()
-            self.assertEqual(code, 0)
-            self.assertIn("SearchSwarm-30B-A3B - WideSeek-R1-4b: +7.0 points", text)
-            result("swarm", 33)
-            self.assertEqual(run()[0], 3)
-
-
 class BatchTest(unittest.TestCase):
     def test_budget(self):
         lengths = [100, 900, 300, 300, 50]

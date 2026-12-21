@@ -126,10 +126,10 @@ class Policy:
         self.home = None
         if parked:
             assert not trainable, "only a model that is not trained can be parked"
-            pin = torch.cuda.is_available()
-            self.home = [p.data.pin_memory() if pin else p.data for p in self.params]
-            for p, home in zip(self.params, self.home):
-                p.data = home
+            for p in self.params:                       # one by one: the memory never holds the model twice
+                if torch.cuda.is_available():
+                    p.data = p.data.pin_memory()
+            self.home = [p.data for p in self.params]
             for b in self.model.buffers():
                 b.data = b.data.to(device)
 

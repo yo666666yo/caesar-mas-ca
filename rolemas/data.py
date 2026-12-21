@@ -46,12 +46,6 @@ def load_bcp_split(data_dir: str, split: str) -> List[Dict]:
     return rows
 
 
-def fixed_sample(rows: Sequence[Dict], n: int, seed: int = 2027) -> List[Dict]:
-    """The n rows with the smallest sha256('sample:<seed>:<qid>'): the same ones on every machine."""
-    rank = lambda r: hashlib.sha256("sample:{}:{}".format(seed, r["qid"]).encode()).hexdigest()  # noqa: E731
-    kept = {r["qid"] for r in sorted(rows, key=rank)[:n]}
-    return [r for r in rows if r["qid"] in kept]
-
 
 def load_gaia(path: str, text_only: bool = True) -> List[Dict]:
     import pyarrow.parquet as pq

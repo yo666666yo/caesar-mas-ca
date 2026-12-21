@@ -8,6 +8,8 @@
 
 这个仓库只放主实验：两种 credit 的训练，以及 GAIA / BrowseComp 上三组团队的对比评测。**跑实验只需要看第一节。只跑两个 baseline 的话看 [BASELINES.md](BASELINES.md)，那份说明可以直接发给别的 agent。**
 
+**2026-12-21：Planner 从 WideSeek-R1-4b 换成 SearchSwarm-30B-A3B。** 两个 baseline 现在就能跑，只看 [BASELINES.md](BASELINES.md)。训练部分还在改，下面关于训练的内容还是旧的，先不要跑 `run_main.sh`。
+
 **现状**
 
 - 没有跑过任何实验，仓库里没有任何结果数字。

@@ -9,20 +9,20 @@
 | 结果目录 | 基准 | Planner | Worker |
 |---|---|---|---|
 | `gaia_qwen3_decompose` | GAIA，127 题 | Qwen3-4B-Instruct-2507 | Qwen3-4B-Instruct-2507 |
-| `gaia_wideseek_decompose` | GAIA，127 题 | WideSeek-R1-4b | Qwen3-4B-Instruct-2507 |
+| `gaia_swarm_decompose` | GAIA，127 题 | SearchSwarm-30B-A3B | Qwen3-4B-Instruct-2507 |
 | `browsecomp_qwen3_decompose` | BrowseComp，固定的 300 题 | Qwen3-4B-Instruct-2507 | Qwen3-4B-Instruct-2507 |
-| `browsecomp_wideseek_decompose` | BrowseComp，固定的 300 题 | WideSeek-R1-4b | Qwen3-4B-Instruct-2507 |
+| `browsecomp_swarm_decompose` | BrowseComp，固定的 300 题 | SearchSwarm-30B-A3B | Qwen3-4B-Instruct-2507 |
 
 全部是推理：Worker 通过 DeepSeek 的搜索接口联网搜索，答案由 DeepSeek 判分。一个脚本依次跑完四次并打印结果表。
 
-**只做这四次评测。** 不要训练，不要跑单测、冒烟测试（`smoke.sh`）、Planner 对比（`planner_check.sh`）或 `run_main.sh`，也不要先拿几道题试跑。
+**只做这四次评测。** 不要训练，不要跑单测、冒烟测试（`smoke.sh`）或 `run_main.sh`，也不要先拿几道题试跑。更早的说明里有 WideSeek-R1-4b 那一组，已经取消，不要跑。
 
 **不要改动**代码、prompt、轮数、步数、题目和判分模型。这两组结果以后要和我们的方法放在同一张表里比，设置必须完全一样。
 
 ## 2. 开始之前需要人提供
 
 - 能访问私有仓库 `yo666666yo/caesar-mas-ca` 的 GitHub 账号。
-- 一台能联网的 Linux 机器，一张 NVIDIA 显卡（80 GB 最省心，24 GB 也能跑，见第 4 步），约 30 GB 空闲磁盘，Python 3.10 或以上。
+- 一台能联网的 Linux 机器，一张 80 GB 显存的 NVIDIA 显卡（SearchSwarm-30B-A3B 的权重就要 61 GB；有两张卡可以两组同时跑），约 80 GB 内存，约 90 GB 空闲磁盘，Python 3.10 或以上。
 - 一个 DeepSeek key，账户里有余额，搜索和判分都用它。建议先充 100 美元，费用见第 4 节。
 - 一个已经在 [GAIA 页面](https://huggingface.co/datasets/gaia-benchmark/GAIA)上同意条款的 Hugging Face 账号。没有的话，第 2 步下载时加 `--gaia-source modelscope`。
 
@@ -39,11 +39,11 @@ pip install -r requirements.txt
 
 已经有这个仓库的话先 `git pull`。
 
-**第 2 步：下载模型和题目**（约 16 GB，断了重跑同一条命令）
+**第 2 步：下载模型和题目**（约 70 GB，断了重跑同一条命令）
 
 ```bash
 huggingface-cli login
-python scripts/download_assets.py --root /data/rolemas --only base wideseek bcp gaia browsecomp
+python scripts/download_assets.py --root /data/rolemas --only base swarm bcp gaia browsecomp
 ```
 
 `/data/rolemas` 可以换成任何目录。访问不了 huggingface.co 时先 `export HF_ENDPOINT=https://hf-mirror.com`。
@@ -61,8 +61,8 @@ export DEEPSEEK_API_KEY=...        # 或者 export DEEPSEEK_KEY_FILE=<权限 600
 nohup bash scripts/run_baselines.sh 0 > baselines.log 2>&1 &
 ```
 
-- `0` 是显卡编号。有两张卡就写 `0 1`，两组各用一张卡同时跑。
-- 显存不到 80 GB 时在前面加 `EXTRA="--set gen_tokens=..."`：48 GB 用 `150000`，24 GB 用 `35000`。这个数只影响速度和显存，不影响结果；显存不够时程序也会自己调小再继续。
+- `0` 是显卡编号。有两张卡就写 `0 1`，两组各用一张卡同时跑，SearchSwarm 那一组在第二张上，那张必须有 80 GB。
+- SearchSwarm 只在写计划时搬上显卡，Worker 干活时它待在内存里，这是正常的。显存不够时程序会自己调小批量再继续，不影响结果。
 
 ## 4. 跑的时候看什么
 

@@ -5,6 +5,8 @@
 # reading) on four BrowseComp-Plus test questions with the string-rule judge. scripts/run_main.sh runs it for you.
 #   WIDESEEK=... MODEL=... BCP=... INDEX=... bash scripts/smoke.sh <gpu>          EXTRA: more settings, e.g. "--set gen_tokens=60000"
 # DEVICE=cpu runs the same steps without a GPU (only sensible with tiny models).
+echo "The Planner is now SearchSwarm-30B-A3B. Its training is being connected; in this commit only scripts/run_baselines.sh works." >&2
+exit 1
 set -eu
 . "$(dirname "$0")/env.sh"
 need WIDESEEK MODEL BCP INDEX

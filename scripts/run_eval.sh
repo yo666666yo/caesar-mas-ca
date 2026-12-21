@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # The main table, on GAIA and on the fixed 300 BrowseComp questions, each in decompose and in control mode:
 #   qwen3           Planner $MODEL          Workers $MODEL
-#   wideseek        Planner $WIDESEEK       Workers $MODEL          the team our training starts from
+#   swarm           Planner $SWARM          Workers $MODEL          the team our training starts from
 #   ours            Planner $OURS/planner   Workers $OURS/worker    the same team after our training
 # Every team works in at most 20 rounds, until its Planner writes DONE, and is answered by the same frozen Aggregator, $MODEL.
 # Two more teams replace one role at a time (role table):
 #   ours_planner    Planner $OURS/planner   Workers $MODEL
-#   ours_worker     Planner $WIDESEEK       Workers $OURS/worker
-# Every Planner writes its plans directly, as in our training. One more team, for the appendix, lets WideSeek-R1-4b think:
-#   wideseek_think  as wideseek, thinking on, up to 1024 tokens for thinking and plan in each round
-#   MODEL=<Qwen3-4B-Instruct-2507> WIDESEEK=<WideSeek-R1-4b> OURS=<runs/rolemas_s1/final_model> \
+#   ours_worker     Planner $SWARM          Workers $OURS/worker
+# Every Planner writes its plans directly, without thinking, as in our training. The 30B Planner needs a GPU with 80 GB; it waits in
+# CPU memory while the Workers are working.
+#   MODEL=<Qwen3-4B-Instruct-2507> SWARM=<SearchSwarm-30B-A3B> OURS=<runs/rolemas_s1/final_model> \
 #   GAIA=<metadata.parquet> BC_CSV=<browse_comp_test_set.csv> BCP=<browsecomp-plus dir> CACHE=<shared cache dir> \
 #   bash scripts/run_eval.sh <gpu>
 # Key: DEEPSEEK_API_KEY in the environment (or DEEPSEEK_KEY_FILE, see scripts/env.sh), for the web search and for grading.
-# Optional: SYSTEMS (default "qwen3 wideseek ours"), BENCHES (default "gaia browsecomp"),
+# Optional: SYSTEMS (default "qwen3 swarm ours"), BENCHES (default "gaia browsecomp"),
 #           MODES (default "decompose control"), EXTRA (more arguments, e.g. "--config configs/ablations/single_round.json").
 # Start it again after an interruption: finished evaluations are skipped, unfinished ones go on after their last finished batch.
 set -u
@@ -22,7 +22,7 @@ need MODEL CACHE DEEPSEEK_API_KEY
 SEARCH=${SEARCH:-deepseek}                              # the same service for all teams that are compared
 [ "$SEARCH" != tavily ] || need TAVILY_API_KEY
 GPU=${1:-0}
-SYSTEMS=${SYSTEMS:-"qwen3 wideseek ours"}
+SYSTEMS=${SYSTEMS:-"qwen3 swarm ours"}
 BENCHES=${BENCHES:-"gaia browsecomp"}
 MODES=${MODES:-"decompose control"}
 EXTRA=${EXTRA:-}
@@ -42,14 +42,13 @@ for bench in $BENCHES; do
     *) echo "unknown bench $bench" >&2; exit 1 ;;
   esac
   for system in $SYSTEMS; do
-    flags=""
+    flags="--planner-parked"
     case $system in
-      qwen3)          planner=$MODEL; worker=$MODEL ;;
-      wideseek)       need WIDESEEK; planner=$WIDESEEK; worker=$MODEL ;;
+      qwen3)          planner=$MODEL; worker=$MODEL; flags="" ;;
+      swarm)          need SWARM; planner=$SWARM; worker=$MODEL ;;
       ours)           trained; planner=$OURS/planner; worker=$OURS/worker ;;
       ours_planner)   trained; planner=$OURS/planner; worker=$MODEL ;;
-      ours_worker)    trained; need WIDESEEK; planner=$WIDESEEK; worker=$OURS/worker ;;
-      wideseek_think) need WIDESEEK; planner=$WIDESEEK; worker=$MODEL; flags="--planner-thinking --planner-max-new 1024" ;;
+      ours_worker)    trained; need SWARM; planner=$SWARM; worker=$OURS/worker ;;
       *) echo "unknown system $system" >&2; exit 1 ;;
     esac
     for mode in $MODES; do
