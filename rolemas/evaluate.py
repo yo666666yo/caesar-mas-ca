@@ -14,10 +14,9 @@ The teams of the main table (scripts/run_eval.sh runs all of them, with the same
         --planner-model <planner> --worker-model <workers> --aggregator-model <Qwen3-4B-Instruct-2507> \
         --search deepseek --cache <shared cache dir> --judge deepseek --out results/gaia_<name>
 
-    # BrowseComp, 300 questions fixed by seed (rows saved in data/browsecomp_eval300_seed2027.json)
+    # BrowseComp: the 300 questions whose rows are in data/browsecomp_eval300_seed2027.json; with --rest the other 966
     python -m rolemas.evaluate --bench browsecomp --data <browse_comp_test_set.csv> \
-        --exclude-train <browsecomp-plus dir> --planner-model <planner> --worker-model <workers> \
-        --aggregator-model <Qwen3-4B-Instruct-2507> \
+        --planner-model <planner> --worker-model <workers> --aggregator-model <Qwen3-4B-Instruct-2507> \
         --search deepseek --cache <shared cache dir> --judge deepseek --out results/bc_<name>
 
 Modes
@@ -56,15 +55,7 @@ def load_bench(args):
     if args.bench == "gaia":
         return D.load_gaia(args.data, text_only=not args.all_gaia)
     if args.bench == "browsecomp":
-        exclude = None
-        if args.exclude_train:
-            exclude = [r["question"] for r in D.load_bcp_split(args.exclude_train, "train")]
-        elif args.exclude_train_jsonl:
-            exclude = [r["question"] for r in D.load_jsonl(args.exclude_train_jsonl)]
-        subset = args.subset or os.path.join("data", "browsecomp_eval{}_seed{}.json".format(args.n, args.subset_seed))
-        return D.browsecomp_subset(args.data, subset, n=args.n, seed=args.subset_seed, exclude_questions=exclude)
-    if args.bench == "bcp":
-        return D.load_bcp_split(args.data, "test")
+        return D.load_browsecomp_part(args.data, args.subset, args.rest)
     return D.load_jsonl(args.data)
 
 
@@ -191,7 +182,7 @@ def after_rounds(rollouts, final, match, judge, limit):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--bench", required=True, choices=["gaia", "browsecomp", "bcp", "jsonl"])
+    ap.add_argument("--bench", required=True, choices=["gaia", "browsecomp", "jsonl"])
     ap.add_argument("--data", required=True)
     ap.add_argument("--planner-model", required=True)
     ap.add_argument("--worker-model", required=True)
@@ -199,20 +190,18 @@ def main():
     ap.add_argument("--planner-thinking", action="store_true", help="let the Planner think first (thinking checkpoints)")
     ap.add_argument("--planner-max-new", type=int, default=0, help="token budget of a plan (raise it with thinking)")
     ap.add_argument("--mode", default="decompose", choices=["decompose", "control"])
-    ap.add_argument("--search", default="deepseek", choices=["deepseek", "tavily", "bm25"])
+    ap.add_argument("--search", default="deepseek", choices=["deepseek", "tavily", "corpus"])
     ap.add_argument("--cache", default="", help="web search cache; share it between all systems that are compared")
     ap.add_argument("--max-requests", type=int, default=0, help="stop when the cache holds this many web requests (0: no limit)")
-    ap.add_argument("--index", default="")
+    ap.add_argument("--index", default="", help="with --search corpus: address of the search engine of the training")
     ap.add_argument("--judge", default="deepseek", choices=["deepseek", "none"])
     ap.add_argument("--judge-url", default=J.DEEPSEEK_URL)
     ap.add_argument("--judge-model", default=J.DEEPSEEK_MODEL)
     ap.add_argument("--judge-key-env", default=J.DEEPSEEK_KEY_ENV)
     ap.add_argument("--all-gaia", action="store_true", help="include questions with attached files (not readable)")
-    ap.add_argument("--n", type=int, default=300, help="BrowseComp: size of the fixed subset")
-    ap.add_argument("--subset-seed", type=int, default=2027, help="BrowseComp: seed of the subset")
-    ap.add_argument("--subset", default="", help="BrowseComp: file with the saved subset (created on first use)")
-    ap.add_argument("--exclude-train", default="", help="BrowseComp-Plus directory whose train questions are excluded")
-    ap.add_argument("--exclude-train-jsonl", default="", help="JSONL of training questions to exclude")
+    ap.add_argument("--subset", default=os.path.join("data", "browsecomp_eval300_seed2027.json"), help="BrowseComp: file with the row "
+                                                                                                       "numbers of the fixed questions")
+    ap.add_argument("--rest", action="store_true", help="BrowseComp: all the other questions instead")
     ap.add_argument("--samples", type=int, default=0, help="extra sampled runs per question")
     ap.add_argument("--limit", type=int, default=0, help="smoke runs: only the first n questions")
     ap.add_argument("--batch", type=int, default=64, help="rollouts per pass (progress and memory)")

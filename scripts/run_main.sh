@@ -15,7 +15,7 @@
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/env.sh"
-need SWARM MODEL BCP INDEX
+need SWARM MODEL TRAIN INDEX EMBEDDER
 TRAIN_ONLY=${TRAIN_ONLY:-}
 [ -n "$TRAIN_ONLY" ] || need GAIA BC_CSV CACHE DEEPSEEK_API_KEY
 [ -e "$SWARM/config.json" ] || { echo "$SWARM is not there; download it (61 GB) with

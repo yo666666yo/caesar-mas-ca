@@ -4,9 +4,9 @@ Planner and the Workers start from different models and the Aggregator is a froz
     python -m unittest tests.test_train_torch -v
 
 The models are far too small to write plans, so converse() returns scripted replies with the tokens these replies have (the real
-one is tested in test_policy_torch.py). Everything else is real: BM25 search, several rounds, splits, team score, readings, both
-updates, saving, resuming and evaluation.
-Skipped when torch, transformers, bm25s or pyarrow is not installed.
+one is tested in test_policy_torch.py), and the search engine compares words instead of vectors (that is tested in test_corpus.py).
+Everything else is real: the service of the search engine, several rounds, splits, team score, readings, both updates, saving,
+resuming and evaluation. Skipped when torch, transformers or pyarrow is not installed.
 """
 from __future__ import annotations
 
@@ -22,9 +22,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 try:
-    import bm25s  # noqa: F401
-    import pyarrow as pa
-    import pyarrow.parquet as pq
+    import pyarrow  # noqa: F401
     import tokenizers  # noqa: F401
     import torch
     import transformers  # noqa: F401
@@ -133,20 +131,22 @@ def script():
         yield
 
 
-@unittest.skipUnless(HAVE, "torch / transformers / bm25s / pyarrow not installed")
+@unittest.skipUnless(HAVE, "torch / transformers / pyarrow not installed")
 class TrainTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from rolemas.tools import build_bm25
+        from rolemas.corpus import Documents
+        from tests.test_corpus import Words, make_index, serve
 
         cls.tmp = tempfile.TemporaryDirectory()
         d = cls.d = Path(cls.tmp.name)
         tiny_qwen(str(d / "swarm"), seed=1, experts=True)
         tiny_qwen(str(d / "base"), seed=2)
-        (d / "corpus").mkdir()
-        pq.write_table(pa.table({"docid": [i for i, _ in DOCS], "text": [t for _, t in DOCS]}), d / "corpus" / "0.parquet")
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            build_bm25(str(d / "corpus"), str(d / "index"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            make_index(d / "search", DOCS)
+        documents = Documents(d / "search" / "index")
+        cls.address, cls.engine = serve(documents, Words(documents))
+        (d / "address").write_text(cls.address)                 # for other processes (test_crew_torch.py)
         names = list(PEOPLE)
         for split, pairs in (("train", [(0, 1), (2, 3), (4, 5), (1, 2)]), ("dev", [(3, 4)])):
             with open(d / (split + ".jsonl"), "w") as f:
@@ -156,6 +156,8 @@ class TrainTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        cls.engine.shutdown()
+        cls.engine.server_close()
         cls.tmp.cleanup()
 
     def run_main(self, module, *args, real=False):
@@ -169,8 +171,8 @@ class TrainTest(unittest.TestCase):
         from rolemas import train
 
         args = ["--worker-model", str(self.d / "base"), "--out", str(self.d / out), "--seed", "1", "--device", "cpu",
-                "--train-kind", "jsonl", "--train-data", str(self.d / "train.jsonl"), "--dev-data", str(self.d / "dev.jsonl"),
-                "--search", "bm25", "--index", str(self.d / "index")]
+                "--train-data", str(self.d / "train.jsonl"), "--dev-data", str(self.d / "dev.jsonl"),
+                "--search", "corpus", "--index", (self.d / "address").read_text()]
         settings = dict(updates=updates, questions_per_update=2, plans_per_question=3, rounds=4, top_k=0, warmup_updates=0,
                         beta_warmup=1, drift_min_count=4, save_every=1, gen_tokens=20000, lr=1e-3)
         for k, v in settings.items():
@@ -249,6 +251,12 @@ class TrainTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, r"\(remove_dependents, worker_baseline\) and cannot be continued"):
             self.train("cut", *two)
         began.write_text(kept)
+        questions = self.d / "train.jsonl"                      # nor one that was begun with other questions
+        text = questions.read_text()
+        questions.write_text(text.replace("when were", "in which years were"))
+        with self.assertRaisesRegex(SystemExit, r"\(training_data\) and cannot be continued"):
+            self.train("cut", *two)
+        questions.write_text(text)
         self.assertIn("resumed at update 2", self.train("cut", *two))
         self.assertTrue(self.same(planner, self.weights("cut", "final_model", "planner")))
         self.assertTrue(self.same(worker, self.weights("cut", "final_model", "worker")))
@@ -261,8 +269,8 @@ class TrainTest(unittest.TestCase):
 
         # the trained team, and the team with only the Planner replaced
         for name, worker_dir, turns in (("ours", self.d / "full" / "final_model" / "worker", ["--take-turns"]), ("planner_only", self.d / "base", [])):
-            self.run_main(evaluate, "--bench", "jsonl", "--data", str(self.d / "dev.jsonl"), "--search", "bm25", "--index",
-                          str(self.d / "index"), "--judge", "none", "--device", "cpu", "--out", str(self.d / name),
+            self.run_main(evaluate, "--bench", "jsonl", "--data", str(self.d / "dev.jsonl"), "--search", "corpus", "--index",
+                          self.address, "--judge", "none", "--device", "cpu", "--out", str(self.d / name),
                           "--planner-model", str(self.d / "full" / "final_model" / "planner"), "--worker-model", str(worker_dir),
                           "--aggregator-model", str(self.d / "base"), "--planner-base", str(self.d / "swarm"), *turns)
             r = json.loads((self.d / name / "result.json").read_text())
@@ -298,8 +306,8 @@ class TrainTest(unittest.TestCase):
         from rolemas.tools import ServiceError
 
         def evaluation(out, *more):
-            self.run_main(evaluate, "--bench", "jsonl", "--data", str(self.d / "train.jsonl"), "--search", "bm25", "--index",
-                          str(self.d / "index"), "--judge", "none", "--device", "cpu", "--batch", "1", "--out", str(self.d / out),
+            self.run_main(evaluate, "--bench", "jsonl", "--data", str(self.d / "train.jsonl"), "--search", "corpus", "--index",
+                          self.address, "--judge", "none", "--device", "cpu", "--batch", "1", "--out", str(self.d / out),
                           "--planner-model", str(self.d / "swarm"), "--worker-model", str(self.d / "base"),
                           "--aggregator-model", str(self.d / "base"), *more)
         evaluation("at_once")

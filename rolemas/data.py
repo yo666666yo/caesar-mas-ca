@@ -1,12 +1,11 @@
 """Question sets. Every loader returns rows {"qid", "question", "answer", ...}.
 
-Training      BrowseComp-Plus train split (parquet, as on the lab servers) or any JSONL with question / answer.
+Training      OpenResearcher: the questions that a team can search for and that have a short answer (openresearcher_questions).
+              scripts/download_assets.py writes them as JSONL; which ones they are is fixed in data/.
 GAIA          validation metadata.parquet; by default only the questions without an attached file.
-BrowseComp    the official encrypted CSV. The evaluation subset is n questions (300) chosen by a fixed seed with a
-              hash ranking that does not depend on the Python version; the seed and the chosen row numbers are
-              saved to a JSON file and reused afterwards. Questions that occur in the training split are excluded
-              BEFORE the choice (BrowseComp-Plus is built from BrowseComp questions), and the count is recorded.
-              Only row numbers are stored: the decrypted questions are never written to the repository.
+BrowseComp    the official encrypted CSV, all 1,266 questions, evaluated in two parts: the 300 whose row numbers are in data/ (the
+              ablations are evaluated on these only) and the other 966. Only row numbers are stored: the decrypted questions are
+              never written to the repository.
 """
 from __future__ import annotations
 
@@ -17,14 +16,14 @@ import json
 import os
 import re
 import unicodedata
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Dict, Iterable, List, Sequence, Tuple
 
 BROWSECOMP_URL = "https://openaipublic.blob.core.windows.net/simple-evals/browse_comp_test_set.csv"
 
 
 def load_jsonl(path: str) -> List[Dict]:
     rows = []
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         for i, line in enumerate(f):
             if not line.strip():
                 continue
@@ -32,19 +31,6 @@ def load_jsonl(path: str) -> List[Dict]:
             rows.append({"qid": str(r.get("qid", r.get("id", i))), "question": r["question"],
                          "answer": str(r["answer"]), "level": str(r.get("level", ""))})
     return rows
-
-
-def load_bcp_split(data_dir: str, split: str) -> List[Dict]:
-    """BrowseComp-Plus: <data_dir>/echo_bcp_{train,test}.parquet with query_id, query, answer."""
-    import pyarrow.parquet as pq
-
-    tab = pq.read_table(os.path.join(data_dir, "echo_bcp_{}.parquet".format(split)),
-                        columns=["query_id", "query", "answer"]).to_pylist()
-    rows = [{"qid": str(r["query_id"]), "question": r["query"], "answer": str(r["answer"]), "level": ""}
-            for r in tab]
-    rows.sort(key=lambda x: (0, int(x["qid"])) if x["qid"].isdigit() else (1, x["qid"]))
-    return rows
-
 
 
 def load_gaia(path: str, text_only: bool = True) -> List[Dict]:
@@ -92,36 +78,62 @@ def fingerprint(question: str) -> str:
     return hashlib.sha1(re.sub(r"[^a-z0-9]+", " ", text).strip().encode()).hexdigest()
 
 
-def choose_subset(rows: Sequence[Dict], n: int, seed: int, exclude_questions: Iterable[str] = ()) -> Dict:
-    """Pick n rows by ranking sha256('<seed>:<row>'); rows whose question is in `exclude_questions` are removed
-    first. Returns the record that is saved next to the results."""
-    banned = {fingerprint(q) for q in exclude_questions}
-    kept = [r for r in rows if fingerprint(r["question"]) not in banned]
-    if len(kept) < n:
-        raise ValueError("only {} questions left after the exclusion, {} requested".format(len(kept), n))
-    ranked = sorted(kept, key=lambda r: hashlib.sha256("{}:{}".format(seed, r["row"]).encode()).hexdigest())
-    chosen = sorted(r["row"] for r in ranked[:n])
-    return {"benchmark": "BrowseComp", "n": n, "seed": seed, "total_rows": len(rows),
-            "excluded_as_training_overlap": len(rows) - len(kept), "rows": chosen}
+def load_browsecomp_part(csv_path: str, subset_path: str, rest: bool = False) -> List[Dict]:
+    """The questions whose row numbers are in the file (the fixed 300), or all the others."""
+    with open(subset_path) as f:
+        chosen = set(json.load(f)["rows"])
+    return [r for r in load_browsecomp(csv_path) if (r["row"] in chosen) != rest]
 
 
-def browsecomp_subset(csv_path: str, subset_path: str, n: int = 300, seed: int = 2027,
-                      exclude_questions: Optional[Iterable[str]] = None) -> List[Dict]:
-    """Load the saved subset, or create and save it on first use."""
-    rows = load_browsecomp(csv_path)
-    if os.path.exists(subset_path):
-        with open(subset_path) as f:
-            record = json.load(f)
-    else:
-        record = choose_subset(rows, n, seed, exclude_questions or ())
-        os.makedirs(os.path.dirname(os.path.abspath(subset_path)), exist_ok=True)
-        with open(subset_path, "w") as f:
-            json.dump(record, f, indent=1)
-    wanted = set(record["rows"])
-    picked = [r for r in rows if r["row"] in wanted]
-    if exclude_questions is not None:
-        banned = {fingerprint(q) for q in exclude_questions}
-        overlap = [r["qid"] for r in picked if fingerprint(r["question"]) in banned]
-        if overlap:
-            raise ValueError("saved subset contains {} training questions, e.g. {}".format(len(overlap), overlap[:3]))
-    return picked
+# ---- OpenResearcher (training) ---------------------------------------------------------------------------------------
+FORMAT_NOTE = re.compile(r"\s*You should follow the format instruction in the requestion strictly and wrap the final answer in \\boxed\{\}\.?")
+FILE = re.compile(r"associated with this task|\battach(?:ed|ment)|\.(?:xlsx?|csv|pdf|docx?|pptx?|png|jpe?g|gif|mp3|mp4|wav|m4a|txt|json|jsonld|xml|py|zip|pdb)\b", re.I)
+MAX_ANSWER_WORDS = 5
+
+
+def clean_answer(answer: str) -> str:
+    """Without \\boxed{...}, \\text{...}, escaped signs, quotation marks around it and a full stop at the end."""
+    a = answer.strip()
+    boxed = re.fullmatch(r"\$*\s*\\boxed\{(.*)\}\s*\$*\.?", a, re.S)
+    a = re.sub(r"\\text(?:bf|it)?\{([^{}]*)\}", r"\1", boxed.group(1) if boxed else a)
+    a = re.sub(r"\\([%$&#_])", r"\1", re.sub(r"\\[ ,;!]", " ", a))
+    a = " ".join(a.split())
+    a = a[:-1] if a.endswith(".") and not re.search(r"\b\w\.$", a) else a            # but not "Washington, D.C."
+    quoted = re.fullmatch(r"[\"\u201c]([^\"\u201c\u201d]*)[\"\u201d]", a)
+    return quoted.group(1) if quoted else a
+
+
+def why_not(question: str, answer: str) -> str:
+    """Why a question of OpenResearcher cannot be used, or "". The team searches English text, and what counts is the probability of
+    exactly the reference answer, so that has to be short, as the answers of BrowseComp and GAIA are (93% have at most 5 words)."""
+    if FILE.search(question):
+        return "needs a file"
+    if re.search(r"[\u0400-\u06ff\u0900-\u0eff\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]", question + answer):
+        return "not in English"
+    if not 1 <= len(answer.split()) <= MAX_ANSWER_WORDS:
+        return "long answer"
+    if answer.lower() in ("yes", "no", "true", "false"):
+        return "yes or no"
+    if re.search(r"\\|[=^{}]|\$[^$]*[a-zA-Z(][^$]*\$", question + " " + answer):
+        return "formula"
+    return ""
+
+
+def openresearcher_questions(rows: Iterable[Dict]) -> Tuple[List[Dict], Dict[str, int]]:
+    """rows with qid, question, answer -> the questions that can be used, each once, and how many were left out for which reason."""
+    kept, left, seen = [], {}, set()
+    for r in sorted(rows, key=lambda r: int(r["qid"])):
+        question = FORMAT_NOTE.sub("", r["question"]).strip()
+        answer = clean_answer(r["answer"])
+        reason = why_not(question, answer) or ("asked before" if fingerprint(question) in seen else "")
+        if reason:
+            left[reason] = left.get(reason, 0) + 1
+            continue
+        seen.add(fingerprint(question))
+        kept.append({"qid": str(r["qid"]), "question": question, "answer": answer})
+    return kept, left
+
+
+def held_out(qids: Sequence[str], n: int, seed: int) -> List[str]:
+    """n of the questions, those with the smallest sha256("<seed>:<qid>")."""
+    return sorted(qids, key=lambda q: hashlib.sha256("{}:{}".format(seed, q).encode()).hexdigest())[:n]

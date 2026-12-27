@@ -1,25 +1,24 @@
 #!/usr/bin/env bash
-# End-to-end check on the real models, offline (no API key needed).
-# Optional; the main experiment does not need it. It goes through: a few rounds of generation, the credit forward passes, two clipped updates
-# with a state save in between, then three small evaluations of the result (plan, no-decomposition control, pruning by the
-# expected score of a report) on four BrowseComp-Plus test questions with the string-rule judge.
-#   SWARM=... MODEL=... BCP=... INDEX=... bash scripts/smoke.sh <gpu>[,<second gpu>]          EXTRA: more settings
-# DEVICE=cpu runs the same steps without a GPU (only sensible with tiny models).
+# End-to-end check on the real models and the real search engine, offline (no API key needed). Optional; the main experiment does not
+# need it. It trains as scripts/run_train.sh does, on the same GPUs, but two small updates only, with a state save in between: a few
+# rounds of generation, the credit forward passes, the clipped updates. Then three small evaluations of the result (plan, control without
+# decomposition, pruning by the expected score of a report) on four of the questions that are not trained on, with the string rule.
+#   SWARM=... MODEL=... TRAIN=... INDEX=... EMBEDDER=... bash scripts/smoke.sh [<gpus>]          EXTRA: more settings
+# DEVICE=cpu runs the same steps without a GPU (only sensible with tiny models and a tiny index).
 set -eu
-. "$(dirname "$0")/env.sh"
-need SWARM MODEL BCP INDEX
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/env.sh"
+need SWARM MODEL TRAIN INDEX EMBEDDER
 DEVICE=${DEVICE:-cuda}
-gpus "${1:-0}"; place "$GPUS"
+gpus "${1:-}"
 EXTRA=${EXTRA:-}
-OUT=$RUNS/smoke
-rm -rf "$OUT" "$RESULTS/smoke_plan" "$RESULTS/smoke_control" "$RESULTS/smoke_prune"
+OUT=$RUNS/smoke_s1
+rm -rf "$OUT" "$OUT.out" "$RESULTS/smoke_plan" "$RESULTS/smoke_control" "$RESULTS/smoke_prune"
 mkdir -p "$RUNS" "$RESULTS"
 cd "$ROOT"
-CUDA_VISIBLE_DEVICES=$GPUS $PY -m rolemas.train --planner-model "$SWARM" --worker-model "$MODEL" \
-  --out "$OUT" --seed 1 --device "$DEVICE" $PLACE \
-  --train-kind bcp --train-data "$BCP" --search bm25 --index "$INDEX" --offload --train-limit 16 --no-dev $EXTRA \
-  --set updates=2 --set questions_per_update=2 --set plans_per_question=2 --set rounds=4 \
-  --set warmup_updates=0 --set beta_warmup=0 --set drift_min_count=4 --set save_every=1
+NAME=smoke EXTRA="--train-limit 16 --no-dev $EXTRA --set updates=2 --set questions_per_update=2 --set plans_per_question=2 --set rounds=4
+  --set warmup_updates=0 --set beta_warmup=0 --set drift_min_count=4 --set save_every=1" bash "$HERE/run_train.sh" "$GPUS" 1
+[ -e "$OUT/done.json" ] || { echo "the training failed; the end of $OUT.out:"; tail -n 30 "$OUT.out"; exit 1; }
 $PY - "$OUT" <<'PYEOF'
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1] + "/log.jsonl")]
@@ -37,14 +36,16 @@ c = credits[-1]
 print("train ok: score {:.3f} (after the first round {:.3f}), {:.1f} rounds, beta {:.2f}, reports {}, {:.0f} s/update, {} GB".format(
     c["score_mean"], c["first_score_mean"], c["rounds"]["mean"], c["beta"], c["status"], rows[-1]["sec_total"], rows[-1]["max_mem_gb"]))
 PYEOF
-EVAL="--device $DEVICE $PLACE --planner-base $SWARM --bench bcp --data $BCP --search bm25 --index $INDEX --judge none --limit 4 $EXTRA --set rounds=4"
+engine_start "$RUNS/search_smoke.log"
+TWO=$(echo "$GPUS" | cut -d, -f1-2); place "$TWO"          # the first GPUs: the search engine is on the others if there are enough
+EVAL="--device $DEVICE $PLACE --planner-base $SWARM --bench jsonl --data $TRAIN/monitor.jsonl $ENGINE_FLAGS --judge none --limit 4 $EXTRA --set rounds=4"
 TEAM="--planner-model $OUT/final_model/planner --worker-model $OUT/final_model/worker --aggregator-model $MODEL"
-CUDA_VISIBLE_DEVICES=$GPUS $PY -m rolemas.evaluate $EVAL $TEAM --out "$RESULTS/smoke_plan" > "$RESULTS/smoke_plan.out" 2>&1
-CUDA_VISIBLE_DEVICES=$GPUS $PY -m rolemas.evaluate $EVAL $TEAM --mode control --out "$RESULTS/smoke_control" \
-  > "$RESULTS/smoke_control.out" 2>&1
-CUDA_VISIBLE_DEVICES=$GPUS $PY -m rolemas.evaluate $EVAL $TEAM --prune-threshold 0.0 --out "$RESULTS/smoke_prune" \
-  > "$RESULTS/smoke_prune.out" 2>&1
 for name in plan control prune; do
+  more=""
+  [ $name != control ] || more="--mode control"
+  [ $name != prune ] || more="--prune-threshold 0.0"
+  CUDA_VISIBLE_DEVICES=$TWO $PY -m rolemas.evaluate $EVAL $TEAM $more --out "$RESULTS/smoke_$name" > "$RESULTS/smoke_$name.out" 2>&1 ||
+    { tail -n 20 "$RESULTS/smoke_$name.out"; exit 1; }
   $PY -c "import json,sys; r=json.load(open(sys.argv[1])); print('eval ok:', sys.argv[2], 'accuracy', r['greedy_accuracy'], 'workers/question', r['greedy_cost']['workers_run_per_question'])" \
     "$RESULTS/smoke_$name/result.json" "$name"
 done

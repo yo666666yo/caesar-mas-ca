@@ -2,7 +2,10 @@
 
     python -m rolemas.train --planner-model <SearchSwarm-30B-A3B> --worker-model <Qwen3-4B-Instruct-2507> \
         --out runs/rolemas_s1 --seed 1 --offload --take-turns \
-        --train-kind bcp --train-data <browsecomp-plus dir> --search bm25 --index <bm25 index>
+        --train-data <openresearcher dir>/train.jsonl --dev-data <openresearcher dir>/monitor.jsonl --index 127.0.0.1:8765
+
+The Workers search a fixed corpus of 15 million web documents. The search engine is a program of its own (rolemas/corpus.py), which
+scripts/run_train.sh starts and stops; --index is its address.
 
 Three models. The Planner continues from SearchSwarm-30B-A3B and the Workers from Qwen3-4B-Instruct-2507; both are trained. The
 Aggregator is a second copy of Qwen3-4B-Instruct-2507 (--aggregator-model, default: where the Workers start from) that is
@@ -29,7 +32,8 @@ matrices and the place of the released model they belong to.) The Aggregator is 
 
 Resume: the full state (both models, fp32 master weights, optimisers, beta history, drift check) is written every
 `save_every` updates to <out>/state and a restart of the same command continues from it. It refuses to do so when the run was begun
-with other settings or by an earlier version of this code with other settings: the readings would have learned something else.
+with other questions, with other settings or by an earlier version of this code with other settings: the readings would have learned
+something else.
 A non-finite loss or gradient skips the update of that model; three updates in a row with a failure stop the run (stopped.json).
 """
 from __future__ import annotations
@@ -47,7 +51,8 @@ from . import credit as CR
 from . import judge as J
 from . import team as T
 from .config import MAY_CHANGE, load_config
-from .runtime import append_json, build_tools, derive_seed, load_rows, mean, question_ids
+from .data import load_jsonl
+from .runtime import append_json, build_tools, derive_seed, mean, question_ids
 
 
 def starts(rows, n=1):
@@ -123,11 +128,10 @@ def main():
     ap.add_argument("--worker-model", required=True, help="where the Workers start from (Qwen3-4B-Instruct-2507)")
     ap.add_argument("--aggregator-model", default="", help="the frozen Aggregator (default: the --worker-model checkpoint)")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--train-kind", default="bcp", choices=["bcp", "jsonl"])
-    ap.add_argument("--train-data", required=True, help="BrowseComp-Plus directory, or a JSONL of question / answer")
-    ap.add_argument("--dev-data", default="", help="JSONL of held-out questions (bcp: the test split is used)")
-    ap.add_argument("--search", default="bm25", choices=["bm25", "deepseek", "tavily"])
-    ap.add_argument("--index", default="", help="BM25 index directory (python -m rolemas.tools build ...)")
+    ap.add_argument("--train-data", required=True, help="JSONL with qid, question and answer")
+    ap.add_argument("--dev-data", default="", help="the same with questions that are not trained on: only looked at now and then")
+    ap.add_argument("--search", default="corpus", choices=["corpus", "deepseek", "tavily"])
+    ap.add_argument("--index", default="", help="address of the offline search engine (python -m rolemas.corpus serve ...)")
     ap.add_argument("--cache", default="", help="web search cache directory (when the web is searched)")
     ap.add_argument("--config", default="", help="JSON file overriding the defaults (configs/default.json)")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override one setting")
@@ -166,20 +170,17 @@ def main():
 
     if crew:
         cfg.lora_rank = 0                       # many GPUs: all parameters of the Planner, too
+    train_rows = load_jsonl(args.train_data)
+    questions = "{} questions, {:x}".format(len(train_rows), derive_seed(*(r["qid"] + r["question"] for r in train_rows)))
     if begun:
-        before, now = json.loads((out / "config.json").read_text())["config"], cfg.to_dict()
+        record = json.loads((out / "config.json").read_text())
+        before, now = dict(record["config"], training_data=record.get("training_data")), dict(cfg.to_dict(), training_data=questions)
         other = sorted(k for k in before.keys() | now.keys() if k not in MAY_CHANGE and before.get(k) != now.get(k))
         if other:
             sys.exit("{} was begun with other settings or by an earlier version of the code ({}) and cannot be continued. Delete this "
                      "directory or choose another --out (NAME for scripts/run_train.sh).".format(out, ", ".join(other)) if first else 1)
 
-    train_rows = load_rows(args.train_kind, args.train_data, "train")
-    dev_rows = []
-    if not args.no_dev:
-        if args.dev_data:
-            dev_rows = load_rows("jsonl", args.dev_data)
-        elif args.train_kind == "bcp":
-            dev_rows = load_rows("bcp", args.train_data, "test")
+    dev_rows = load_jsonl(args.dev_data) if args.dev_data and not args.no_dev else []
     assert not ({r["qid"] for r in train_rows} & {r["qid"] for r in dev_rows}), "train / dev questions overlap"
     if args.train_limit:
         train_rows = train_rows[:args.train_limit]
@@ -230,7 +231,7 @@ def main():
     elif first:
         for name in ("log.jsonl", "dev.jsonl", "samples.jsonl"):
             (out / name).unlink(missing_ok=True)
-        (out / "config.json").write_text(json.dumps({"config": cfg.to_dict(), "args": vars(args)}, indent=1))
+        (out / "config.json").write_text(json.dumps({"config": cfg.to_dict(), "training_data": questions, "args": vars(args)}, indent=1))
 
     if first:
         for name in ("state.old", "state.tmp"):

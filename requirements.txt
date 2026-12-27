@@ -4,6 +4,5 @@ transformers==4.57.1
 tokenizers==0.22.2
 huggingface_hub==0.36.2
 safetensors>=0.4.3
-bm25s==0.3.17
 numpy==1.26.0
 pyarrow==22.0.0

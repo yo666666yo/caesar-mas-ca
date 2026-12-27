@@ -71,30 +71,16 @@ class BrowseCompTest(unittest.TestCase):
         text = "Who wrote it \u2014 and when?"
         self.assertEqual(D.decrypt(D.encrypt(text, "pw"), "pw"), text)
 
-    def test_subset_is_fixed_saved_and_excludes_training_questions(self):
+    def test_the_two_parts(self):
         with tempfile.TemporaryDirectory() as d:
-            path = self.make_csv(d)
-            rows = D.load_browsecomp(path)
-            self.assertEqual(rows[7]["question"], "Question number 7?")
-            train = ["question number 3?", "Question  number 11 ?", "something else"]
-            rec = D.choose_subset(rows, 10, seed=2027, exclude_questions=train)
-            self.assertEqual(rec, D.choose_subset(rows, 10, seed=2027, exclude_questions=train))
-            self.assertEqual(len(rec["rows"]), 10)
-            self.assertEqual(rec["excluded_as_training_overlap"], 2)
-            self.assertFalse({3, 11} & set(rec["rows"]))
-            self.assertNotEqual(rec["rows"], D.choose_subset(rows, 10, seed=1)["rows"])
-            sub = os.path.join(d, "sub", "subset.json")
-            a = D.browsecomp_subset(path, sub, n=10, seed=2027, exclude_questions=train)
-            with open(sub) as f:
-                saved = json.load(f)
-            self.assertEqual(saved["seed"], 2027)
-            self.assertEqual([r["row"] for r in a], saved["rows"])
-            b = D.browsecomp_subset(path, sub, n=10, seed=999)        # the saved file wins over new arguments
-            self.assertEqual([r["qid"] for r in a], [r["qid"] for r in b])
-            with self.assertRaises(ValueError):                       # a saved subset that overlaps training is refused
-                D.browsecomp_subset(path, sub, exclude_questions=[a[0]["question"]])
-            with self.assertRaises(ValueError):
-                D.choose_subset(rows, 50, seed=1)
+            path, subset = self.make_csv(d), os.path.join(d, "subset.json")
+            with open(subset, "w") as f:
+                json.dump({"rows": [3, 11, 39]}, f)
+            self.assertEqual([r["question"] for r in D.load_browsecomp_part(path, subset)], ["Question number {}?".format(i) for i in (3, 11, 39)])
+            rest = D.load_browsecomp_part(path, subset, rest=True)
+            self.assertEqual([r["row"] for r in rest], [i for i in range(40) if i not in (3, 11, 39)])
+        with open(os.path.join(ROOT, "data", "browsecomp_eval300_seed2027.json")) as f:
+            self.assertEqual(len({r for r in json.load(f)["rows"] if 0 <= r < 1266}), 300)
 
     def test_jsonl(self):
         with tempfile.TemporaryDirectory() as d:
@@ -102,6 +88,69 @@ class BrowseCompTest(unittest.TestCase):
             with open(path, "w") as f:
                 f.write(json.dumps({"qid": "a", "question": "Q?", "answer": 3}) + "\n\n")
             self.assertEqual(D.load_jsonl(path), [{"qid": "a", "question": "Q?", "answer": "3", "level": ""}])
+
+
+class OpenResearcherTest(unittest.TestCase):
+    def test_answers_are_cleaned(self):
+        for raw, clean in (("\\boxed{Hawthorn}", "Hawthorn"), ("$$\\boxed{The\\ Walt\\ Disney\\ Company}$$", "The Walt Disney Company"),
+                           ("\\boxed{\\text{Lagos State}}", "Lagos State"), ("\\boxed{11.6\\%}", "11.6%"), ("Albert Einstein.", "Albert Einstein"),
+                           ("Washington, D.C.", "Washington, D.C."), ('"Vincent and the Doctor"', "Vincent and the Doctor"),
+                           ("\u201cHeroes\u201d", "Heroes"), (" a\n b ", "a b"), ("\\boxed{\\frac{1}{2}}", "\\frac{1}{2}")):
+            self.assertEqual(D.clean_answer(raw), clean)
+
+    def test_which_questions_are_used(self):
+        note = " You should follow the format instruction in the requestion strictly and wrap the final answer in \\boxed{}."
+        rows = [(5, "Who directed it?" + note, "\\boxed{Nolan}"), (3, "Who  directed it", "Nolan"), (1, "What does it cost?", "$5 million"),
+                (2, "How many are in the table? Note: A Excel file '/x/t.xlsx' is associated with this task.", "3"), (4, "\u8c01\uff1f", "Nolan"),
+                (6, "Why?", "Because of the rain in the spring"), (7, "Is it?", "Yes"), (8, "Solve $x + 1 = 2$.", "1"), (9, "Half of one?", "\\frac{1}{2}")]
+        kept, left = D.openresearcher_questions([{"qid": q, "question": t, "answer": a} for q, t, a in rows])
+        self.assertEqual(kept, [{"qid": "1", "question": "What does it cost?", "answer": "$5 million"},
+                                {"qid": "3", "question": "Who  directed it", "answer": "Nolan"}])
+        self.assertEqual(left, {"needs a file": 1, "not in English": 1, "asked before": 1, "long answer": 1, "yes or no": 1, "formula": 2})
+        self.assertEqual(kept, D.openresearcher_questions([{"qid": q, "question": t, "answer": a} for q, t, a in rows[::-1]])[0])
+
+    def test_the_saved_choice(self):
+        with open(os.path.join(ROOT, "data", "openresearcher_split_seed2027.json")) as f:
+            split = json.load(f)
+        train, monitor = split["train"], split["monitor"]
+        self.assertEqual((len(set(train)), len(set(monitor)), len(set(train) & set(monitor))), (2873, 64, 0))
+        self.assertEqual(sum(split["left_out"].values()) + len(train) + len(monitor), split["questions"])
+        self.assertEqual(sorted(D.held_out(train + monitor, 64, split["seed"])), sorted(monitor))
+        self.assertEqual(Config().dev_questions, len(monitor))
+
+
+class TableTest(unittest.TestCase):
+    def test_the_two_parts_of_browsecomp_are_put_together(self):
+        import contextlib
+        import importlib.util
+        import io
+        import sys
+        from unittest.mock import patch
+
+        spec = importlib.util.spec_from_file_location("collect", os.path.join(ROOT, "scripts", "collect_results.py"))
+        collect = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(collect)
+        with tempfile.TemporaryDirectory() as d:
+            def result(name, n, accuracy, rounds):
+                os.makedirs(os.path.join(d, name))
+                with open(os.path.join(d, name, "result.json"), "w") as f:
+                    json.dump({"n_questions": n, "greedy_accuracy": accuracy, "greedy_rounds": {"mean": rounds},
+                               "greedy_accuracy_after_round": {"1": accuracy / 2, "20": accuracy}}, f)
+
+            def table():
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), patch.object(sys, "argv", ["collect", d]):
+                    collect.main()
+                return out.getvalue().splitlines()
+            result("browsecomp_qwen3_decompose", 300, 0.16, 5.0)
+            lines = table()
+            self.assertEqual(lines[1].split("|")[2].split(), ["--", "16.00", "--", "--"])
+            self.assertIn("BrowseComp   8.00  16.00 (5.0, only the 300 questions)", lines[6])
+            result("browsecomp_rest_qwen3_decompose", 966, 0.10, 7.0)
+            lines = table()
+            both = (300 * 16 + 966 * 10) / 1266
+            self.assertEqual(lines[1].split("|")[2].split(), ["{:.2f}".format(both), "16.00", "--", "--"])
+            self.assertIn("{:6.2f} {:6.2f} ({:.1f})".format(both / 2, both, (300 * 5 + 966 * 7) / 1266), lines[6])
 
 
 class JudgeTest(unittest.TestCase):

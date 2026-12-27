@@ -7,7 +7,6 @@ import random
 from pathlib import Path
 from typing import Dict, List, Sequence
 
-from . import data as D
 from . import tools as TL
 from .stats import mean, spread  # noqa: F401 - used by train.py and evaluate.py
 
@@ -35,22 +34,12 @@ def question_ids(n: int, seed: int, update: int, batch: int) -> List[int]:
     return ids
 
 
-def load_rows(kind: str, path: str, split: str = "train") -> List[Dict]:
-    if kind == "bcp":
-        return D.load_bcp_split(path, split)
-    if kind == "jsonl":
-        return D.load_jsonl(path)
-    if kind == "gaia":
-        return D.load_gaia(path)
-    raise ValueError(kind)
-
-
 def build_tools(search: str, index: str = "", cache: str = "", max_requests: int = 0):
     """(tools, source) where source selects the wording of the prompts: a fixed corpus or the web."""
-    if search == "bm25":
+    if search == "corpus":
         if not index:
-            raise ValueError("--index is required with --search bm25")
-        return TL.BM25Tools(index), "corpus"
+            raise ValueError("--index is required with --search corpus")
+        return TL.CorpusTools(index), "corpus"
     web = {"deepseek": TL.DeepSeekTools, "tavily": TL.TavilyTools}
     if search in web:
         if not cache:

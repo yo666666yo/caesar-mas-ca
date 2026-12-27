@@ -5,7 +5,7 @@
 
 DeepSeekTools   the live web (GAIA, BrowseComp) through the Search and Fetch services of DeepSeek; same key as the judge
 TavilyTools     the same through Tavily (--search tavily); teams that are compared must use the same service
-BM25Tools       a fixed local corpus (training on BrowseComp-Plus), fully offline
+CorpusTools     the offline search engine of the training (rolemas/corpus.py): a fixed corpus of 15 million web documents
 StaticTools     a dictionary; for tests and dry runs
 """
 from __future__ import annotations
@@ -236,99 +236,35 @@ class TavilyTools(WebTools):
                 for r in _post("https://api.tavily.com/search", body, self.key, self.timeout)["results"][:arg[1]]]
 
 
-class BM25Tools:
-    """BM25 over a fixed corpus, built by `python -m rolemas.tools build --corpus <dir of parquet> --out <index>`.
-    Tokenisation: lower case, split on non-alphanumerics, no stemming. A hit shows the window of the document with
-    the most distinct query terms; open() returns the document from its beginning."""
+class CorpusTools:
+    """The offline search engine of the training. It is a program of its own that runs next to the training (rolemas/corpus.py), because
+    all processes of the training share it. address: of that program, like 127.0.0.1:8765."""
 
-    TOKEN = re.compile(r"[a-z0-9]+")
-    WINDOW, STRIDE = 120, 60
+    PATIENCE = 120.0                    # seconds until an engine that does not answer is given up
 
-    def __init__(self, index_dir: str):
-        import bm25s
-        import numpy as np
-
-        self.model = bm25s.BM25.load(os.path.join(index_dir, "bm25"), mmap=True)
-        with open(os.path.join(index_dir, "docids.json")) as f:
-            self.docids = json.load(f)
-        self.texts = np.load(os.path.join(index_dir, "texts.npy"), allow_pickle=True)
-        with open(os.path.join(index_dir, "vocab.json")) as f:
-            self.vocab = json.load(f)
-        self.row = {d: i for i, d in enumerate(self.docids)}
-        self.cache: Dict[str, List[Dict]] = {}
+    def __init__(self, address: str):
+        self.address = address
         self.stats = {"searches": 0, "opens": 0}
 
-    @classmethod
-    def tokenize(cls, text: str) -> List[str]:
-        return cls.TOKEN.findall((text or "").lower())
+    def _ask(self, body: Dict):
+        from .corpus import ask
 
-    @staticmethod
-    def split_front_matter(text: str):
-        """(title, body) from the corpus format '---\\ntitle: ...\\n---\\nbody'."""
-        title, body = "", text or ""
-        if body.startswith("---"):
-            end = body.find("\n---", 3)
-            if end > 0:
-                head, body = body[3:end], body[end + 4:]
-                for line in head.splitlines():
-                    if line.lower().startswith("title:"):
-                        title = line.split(":", 1)[1].strip()
-        return title, body.strip()
-
-    @classmethod
-    def best_window(cls, body: str, query_terms: set) -> str:
-        words = body.split()
-        if len(words) <= cls.WINDOW:
-            return " ".join(words)
-        lowered = [set(cls.TOKEN.findall(w.lower())) for w in words]
-        starts = list(range(0, len(words) - cls.WINDOW + 1, cls.STRIDE))
-        if starts[-1] != len(words) - cls.WINDOW:
-            starts.append(len(words) - cls.WINDOW)
-        best, best_score = 0, -1
-        for s in starts:
-            seen = set()
-            for toks in lowered[s:s + cls.WINDOW]:
-                seen |= toks & query_terms
-            if len(seen) > best_score:
-                best, best_score = s, len(seen)
-        return " ".join(words[best:best + cls.WINDOW])
+        end = time.time() + self.PATIENCE
+        while True:
+            try:
+                return ask(self.address, body)
+            except Exception as exc:  # noqa: BLE001 - it is gone, or it reports an error, such as a lack of GPU memory
+                if time.time() > end:
+                    raise ServiceError("the search engine at {} does not answer: {!r}".format(self.address, exc))
+            time.sleep(2.0)
 
     def search(self, queries: Sequence[str], k: int) -> List[List[Dict]]:
-        todo = [q for q in dict.fromkeys(queries) if q not in self.cache]
-        ids = [[self.vocab[t] for t in self.tokenize(q) if t in self.vocab] for q in todo]
-        for q, x in zip(todo, ids):
-            if not x:
-                self.cache[q] = []
-        nonempty = [i for i, x in enumerate(ids) if x]
-        if nonempty:
-            docs, scores = self.model.retrieve([ids[i] for i in nonempty], k=k, show_progress=False, n_threads=4)
-            for row, i in enumerate(nonempty):
-                terms = set(self.tokenize(todo[i]))
-                hits = []
-                for d, sc in zip(docs[row], scores[row]):
-                    if sc <= 0:
-                        continue
-                    title, body = self.split_front_matter(str(self.texts[int(d)]))
-                    hits.append({"docid": self.docids[int(d)], "title": title, "score": float(sc),
-                                 "text": self.best_window(body, terms)})
-                self.cache[todo[i]] = hits
         self.stats["searches"] += len(queries)
-        out = [self.cache[q] for q in queries]
-        if len(self.cache) > 200_000:
-            self.cache.clear()
-        return out
+        return self._ask({"queries": list(queries), "k": k})
 
     def open(self, ids: Sequence[str], words: int) -> List[Optional[str]]:
         self.stats["opens"] += len(ids)
-        out: List[Optional[str]] = []
-        for d in ids:
-            i = self.row.get(str(d).strip())
-            if i is None:
-                out.append(None)
-                continue
-            title, body = self.split_front_matter(str(self.texts[i]))
-            out.append(" ".join((title + ". " + body).split()[:words]))
-        return out
+        return self._ask({"open": list(ids), "words": words})
 
 
 class StaticTools:
@@ -351,48 +287,3 @@ class StaticTools:
     def open(self, ids: Sequence[str], words: int) -> List[Optional[str]]:
         self.stats["opens"] += len(ids)
         return [" ".join(self.docs[d].split()[:words]) if d in self.docs else None for d in ids]
-
-
-def build_bm25(corpus_dir: str, out_dir: str) -> None:
-    import glob
-
-    import bm25s
-    import numpy as np
-    import pyarrow.parquet as pq
-
-    docids, texts = [], []
-    for f in sorted(glob.glob(os.path.join(corpus_dir, "*.parquet"))):
-        t = pq.read_table(f, columns=["docid", "text"])
-        docids += [str(x) for x in t.column("docid").to_pylist()]
-        texts += t.column("text").to_pylist()
-    vocab: Dict[str, int] = {}
-    corpus_ids = [[vocab.setdefault(tok, len(vocab)) for tok in BM25Tools.tokenize(text)] for text in texts]
-    model = bm25s.BM25(k1=1.5, b=0.75, method="lucene")
-    model.index((corpus_ids, vocab), show_progress=True)
-    os.makedirs(out_dir, exist_ok=True)
-    model.save(os.path.join(out_dir, "bm25"))
-    with open(os.path.join(out_dir, "docids.json"), "w") as f:
-        json.dump(docids, f)
-    with open(os.path.join(out_dir, "vocab.json"), "w") as f:
-        json.dump(vocab, f)
-    np.save(os.path.join(out_dir, "texts.npy"), np.array(texts, dtype=object), allow_pickle=True)
-    print(json.dumps({"docs": len(docids), "vocab": len(vocab)}))
-
-
-if __name__ == "__main__":
-    import argparse
-
-    ap = argparse.ArgumentParser()
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    b = sub.add_parser("build", help="build the BM25 index of a corpus")
-    b.add_argument("--corpus", required=True)
-    b.add_argument("--out", required=True)
-    q = sub.add_parser("query", help="try one query against an index")
-    q.add_argument("--index", required=True)
-    q.add_argument("text")
-    args = ap.parse_args()
-    if args.cmd == "build":
-        build_bm25(args.corpus, args.out)
-    else:
-        for hit in BM25Tools(args.index).search([args.text], 5)[0]:
-            print(hit["docid"], round(hit["score"], 2), hit["title"], "|", hit["text"][:200])

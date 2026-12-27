@@ -4,7 +4,7 @@
 
 ## 1. 要跑什么
 
-同一套多智能体流程，只换 Planner，在两个基准上各跑一遍，一共四次评测：
+同一套多智能体流程，只换 Planner，在两个基准上各跑一遍。BrowseComp 的 1,266 题分成固定的 300 题和其余 966 题两次跑，所以一共六次评测：
 
 | 结果目录 | 基准 | Planner | Worker |
 |---|---|---|---|
@@ -12,10 +12,14 @@
 | `gaia_swarm_decompose` | GAIA，127 题 | SearchSwarm-30B-A3B | Qwen3-4B-Instruct-2507 |
 | `browsecomp_qwen3_decompose` | BrowseComp，固定的 300 题 | Qwen3-4B-Instruct-2507 | Qwen3-4B-Instruct-2507 |
 | `browsecomp_swarm_decompose` | BrowseComp，固定的 300 题 | SearchSwarm-30B-A3B | Qwen3-4B-Instruct-2507 |
+| `browsecomp_rest_qwen3_decompose` | BrowseComp，其余 966 题 | Qwen3-4B-Instruct-2507 | Qwen3-4B-Instruct-2507 |
+| `browsecomp_rest_swarm_decompose` | BrowseComp，其余 966 题 | SearchSwarm-30B-A3B | Qwen3-4B-Instruct-2507 |
 
-全部是推理：Worker 通过 DeepSeek 的搜索接口联网搜索，答案由 DeepSeek 判分。一个脚本依次跑完四次并打印结果表。
+**前四次已经跑完的话（2026-12-25 跑完过一次），只需要补后两次。** 那四次的结果继续有效，不要重跑：代码更新后评测的 prompt、轮数、搜索和判分都没有变。补的时候 `$RESULTS` 和 `$CACHE` 必须是原来那两个目录，脚本看到已有的结果会自己跳过。**补题要花钱，开始之前先向负责人确认可以开始。**
 
-**只做这四次评测。** 不要训练，不要跑单测、冒烟测试（`smoke.sh`）或 `run_main.sh`，也不要先拿几道题试跑。更早的说明里有 WideSeek-R1-4b 那一组，已经取消，不要跑。
+全部是推理：Worker 通过 DeepSeek 的搜索接口联网搜索，答案由 DeepSeek 判分。一个脚本依次跑完并打印结果表。
+
+**只做这些评测。** 不要训练，不要跑单测、冒烟测试（`smoke.sh`）或 `run_main.sh`，也不要先拿几道题试跑。更早的说明里有 WideSeek-R1-4b 那一组，已经取消，不要跑。
 
 **不要改动**代码、prompt、轮数、步数、题目和判分模型。这两组结果以后要和我们的方法放在同一张表里比，设置必须完全一样。
 
@@ -39,11 +43,11 @@ pip install -r requirements.txt
 
 已经有这个仓库的话先 `git pull`。跑到一半也可以 pull，之后重跑同一条命令会接着跑。
 
-**第 2 步：下载模型和题目**（约 70 GB，断了重跑同一条命令）
+**第 2 步：下载模型和题目**（约 70 GB，断了重跑同一条命令，已经下载过的会跳过）
 
 ```bash
 huggingface-cli login
-python scripts/download_assets.py --root /data/rolemas --only base swarm bcp gaia browsecomp
+python scripts/download_assets.py --root /data/rolemas --only base swarm gaia browsecomp
 ```
 
 `/data/rolemas` 可以换成任何目录。访问不了 huggingface.co 时先 `export HF_ENDPOINT=https://hf-mirror.com`。
@@ -62,7 +66,7 @@ nohup bash scripts/run_baselines.sh > baselines.log 2>&1 &
 ```
 
 - 默认用这台机器上的全部显卡：题目分给多个程序同时做，Qwen3-4B 组每张卡一个，SearchSwarm 组每两张卡一个。只用一部分就写编号，例如 `run_baselines.sh 0,1,2,3`。
-- 用旧版代码做到一半的评测不能直接接着跑：在 `$RESULTS` 里删掉那一组还没有 `result.json` 的目录再开始。已经做完的会跳过，搜过的结果在 `$CACHE` 里，不会重复收费。
+- 已经做完的评测会跳过，搜过的结果在 `$CACHE` 里，不会重复收费。
 - 只有一张卡时，SearchSwarm 只在写计划时搬上显卡，Worker 干活时它待在内存里，这是正常的。显存不够时程序会自己调小批量再继续，不影响结果。
 
 ## 4. 跑的时候看什么
@@ -77,7 +81,7 @@ nohup bash scripts/run_baselines.sh > baselines.log 2>&1 &
 
 **费用。** 搜索按成功的次数收费，每千次 0.75 美元（[官网价目表](https://api-docs.deepseek.com/quick_start/pricing)，2026-12-21）；网页正文随搜索结果一起返回，打开网页一般不再收费。每题最多 20 轮、每轮 4 个 Worker、每个 Worker 19 次搜索或打开网页，也就是最多 1,520 次请求，实际多少取决于模型几轮停下。判分另外估计要几美元（实测每次约 400 个输入 token、400 个输出 token）。搜索和判分在 2026-12-21 用真的 key 试过，都正常。
 
-**请求总数到 100,000 次（约 75 美元）时脚本会自己停下**，免得账单失控。这时把 `baselines.log` 的结尾和已经打印的 `[eval]` 行发给负责人，确认预算后用更大的上限接着跑，例如 `MAX_REQUESTS=200000 bash scripts/run_baselines.sh`；`MAX_REQUESTS=0` 表示不设上限。
+**脚本有一个请求总数的上限，到了就自己停下**，免得账单失控。固定的 300 题已经跑完时，它按这 300 题的用量估算其余 966 题还要多少次请求、多少钱，打印在 `baselines.log` 开头，上限是已经用掉的次数加上估算的 1.5 倍。从零开始跑时没有用量可以参考，上限是 100,000 次（约 75 美元）。停下以后，把 `baselines.log` 的结尾和已经打印的 `[eval]` 行发给负责人，确认预算后用更大的上限接着跑，例如 `MAX_REQUESTS=300000 bash scripts/run_baselines.sh`（数的是 `$CACHE` 里的总数，包括以前的）；`MAX_REQUESTS=0` 表示不设上限。
 
 ## 5. 停下来了怎么办
 
@@ -96,7 +100,7 @@ nohup bash scripts/run_baselines.sh > baselines.log 2>&1 &
 
 ## 6. 跑完交回什么
 
-`baselines.log` 最后一行是 `ALL FOUR EVALUATIONS ARE FINISHED` 才算跑完。请交回：
+`baselines.log` 最后一行是 `ALL SIX EVALUATIONS ARE FINISHED` 才算跑完。请交回：
 
 1. `baselines.log` 里最后一张结果表（`RoleMAS` 那一行是空的，正常）。
 2. 整个 `results/` 目录（不含模型权重）：每次评测的 `result.json`、`per_question.json`、完整轨迹 `*_greedy.jsonl`，以及 `commit.txt`（跑的是哪一版代码）。

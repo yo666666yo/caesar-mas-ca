@@ -13,7 +13,6 @@ runs/
 results/
 cache/
 websearch_cache/
-bm25_index/
 *.parquet
 *.csv
 *.safetensors
@@ -22,7 +21,7 @@ bm25_index/
 data/*
 !data/README.md
 !data/browsecomp_eval*_seed*.json
-!data/bcp_split_seed*.json
+!data/openresearcher_split_seed*.json
 
 __pycache__/
 *.pyc

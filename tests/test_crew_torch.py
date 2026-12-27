@@ -125,7 +125,7 @@ def train(d, out, dies):
         print(test.train(out, "--planner-model", str(Path(d) / "swarm")), flush=True)
 
 
-@unittest.skipUnless(HAVE, "torch / transformers / bm25s / pyarrow not installed")
+@unittest.skipUnless(HAVE, "torch / transformers / pyarrow not installed")
 class CrewTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -204,8 +204,8 @@ class CrewTest(unittest.TestCase):
         results = []
         for out, runs in (("alone", [[]]), ("shared", [["--share"], ["--share"], ["--collect"]])):
             for more in runs:
-                TT.TrainTest.run_main(self, evaluate, "--bench", "jsonl", "--data", str(self.d / "train.jsonl"), "--search", "bm25",
-                                      "--index", str(self.d / "index"), "--judge", "none", "--device", "cpu", "--batch", "1",
+                TT.TrainTest.run_main(self, evaluate, "--bench", "jsonl", "--data", str(self.d / "train.jsonl"), "--search", "corpus",
+                                      "--index", TT.TrainTest.address, "--judge", "none", "--device", "cpu", "--batch", "1",
                                       "--out", str(self.d / out), "--planner-model", str(self.d / "many" / "final_model" / "planner"),
                                       "--worker-model", str(self.d / "many" / "final_model" / "worker"),
                                       "--aggregator-model", str(self.d / "base"), *more)

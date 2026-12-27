@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The main table, on GAIA and on the fixed 300 BrowseComp questions, each in decompose and in control mode:
+# The main table, on GAIA (127 questions) and on BrowseComp (all 1,266), each in decompose and in control mode:
 #   qwen3           Planner $MODEL          Workers $MODEL
 #   swarm           Planner $SWARM          Workers $MODEL          the team our training starts from
 #   ours            Planner $OURS/planner   Workers $OURS/worker    the same team after our training
@@ -11,10 +11,12 @@
 # All GPUs are used: the questions are divided among several programs, one per GPU, or one per pair of GPUs when the 30B Planner takes
 # part (80 GB each). With a single GPU it waits in CPU memory while the Workers are working.
 #   MODEL=<Qwen3-4B-Instruct-2507> SWARM=<SearchSwarm-30B-A3B> OURS=<runs/rolemas_s1/final_model> \
-#   GAIA=<metadata.parquet> BC_CSV=<browse_comp_test_set.csv> BCP=<browsecomp-plus dir> CACHE=<shared cache dir> \
+#   GAIA=<metadata.parquet> BC_CSV=<browse_comp_test_set.csv> CACHE=<shared cache dir> \
 #   bash scripts/run_eval.sh [<gpus>, like 0,1,2,3; default: all GPUs of the machine]
 # Key: DEEPSEEK_API_KEY in the environment (or DEEPSEEK_KEY_FILE, see scripts/env.sh), for the web search and for grading.
-# Optional: SYSTEMS (default "qwen3 swarm ours"), BENCHES (default "gaia browsecomp"),
+# BrowseComp comes in two parts: "browsecomp", the fixed 300 questions, which are enough for the ablations, the role table and the control
+# mode, and "browsecomp_rest", the other 966. The table at the end puts them together.
+# Optional: SYSTEMS (default "qwen3 swarm ours"), BENCHES (default "gaia browsecomp browsecomp_rest"),
 #           MODES (default "decompose control"), EXTRA (more arguments, e.g. "--config configs/ablations/single_round.json").
 # Start it again after an interruption: finished evaluations are skipped, unfinished ones go on after their last finished batch.
 set -u
@@ -23,7 +25,7 @@ need MODEL CACHE DEEPSEEK_API_KEY
 SEARCH=${SEARCH:-deepseek}                              # the same service for all teams that are compared
 [ "$SEARCH" != tavily ] || need TAVILY_API_KEY
 SYSTEMS=${SYSTEMS:-"qwen3 swarm ours"}
-BENCHES=${BENCHES:-"gaia browsecomp"}
+BENCHES=${BENCHES:-"gaia browsecomp browsecomp_rest"}
 MODES=${MODES:-"decompose control"}
 EXTRA=${EXTRA:-}
 DEVICE=${DEVICE:-cuda}
@@ -38,8 +40,9 @@ trained() {                                             # a finished run has one
 }
 for bench in $BENCHES; do
   case $bench in
-    gaia)       need GAIA; data="--bench gaia --data $GAIA" ;;
-    browsecomp) need BC_CSV BCP; data="--bench browsecomp --data $BC_CSV --exclude-train $BCP" ;;
+    gaia)            need GAIA; data="--bench gaia --data $GAIA" ;;
+    browsecomp)      need BC_CSV; data="--bench browsecomp --data $BC_CSV" ;;
+    browsecomp_rest) need BC_CSV; data="--bench browsecomp --data $BC_CSV --rest" ;;
     *) echo "unknown bench $bench" >&2; exit 1 ;;
   esac
   for system in $SYSTEMS; do
@@ -59,6 +62,7 @@ for bench in $BENCHES; do
     for mode in $MODES; do
       out="$RESULTS/${bench}_${system}_${mode}"
       [ -e "$out/result.json" ] && continue
+      [ "$bench $mode" = "browsecomp_rest control" ] && continue
       echo "[$(date -u +%FT%TZ)] $bench $system $mode"
       evaluate() {                                      # <gpus> <log> <more arguments>
         local gpus=$1 log=$2 turns=""; shift 2

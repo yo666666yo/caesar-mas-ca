@@ -10,14 +10,16 @@
 
 **现状**
 
-- 没有跑过任何实验，仓库里没有任何结果数字。
-- 单测共 121 个，含依赖 torch 的 28 个，全部通过。其中 2 个用多个进程模拟多张卡：3 个进程一起算出的更新、分数和读数与单进程一致，断点续跑和换进程数续跑也一致。
-- 完整流程（训练、断点续跑、评测、冒烟脚本）只在 CPU 上用随机初始化的小模型跑通过（Planner 用的是同样结构的 MoE 小模型）。**没有在 GPU 上、也没有用真正的权重跑过**，显存和耗时都没有实测，DeepSeek 的搜索、打开网页和判分已经用真的 key 单独试过，都正常。出错请把报错发回来，不要自己改代码绕过去。
-- **之前拉过代码的请先 `git pull`**。2026-12-21 起 Planner 从 WideSeek-R1-4b 换成 SearchSwarm-30B-A3B，团队放开到最多 20 轮，Worker 放开到最多 20 步，两种 credit 的算法也跟着改过。用更早的 commit 训练出来的结果和现在的论文对不上，也不能从它的存档续跑。以前下载的 Qwen3-4B、数据和 BM25 索引都还能用，只要再下载 SearchSwarm（见第 2 步）。**最近一次改的是 Worker credit**（配置里多了 `worker_baseline`）：之前训练出来的要重训，脚本会拒绝从旧存档续跑。两个 baseline 不受影响，跑到一半的评测 `git pull` 之后重跑同一条命令会接着跑。
+- 我们的方法还没有训练过。两个 baseline 已经跑完 GAIA 的 127 题和 BrowseComp 的 300 题（2026-12-25），BrowseComp 其余 966 题还没有跑。仓库里没有结果数字。
+- 单测共 133 个，含依赖 torch 的 29 个，全部通过。其中 2 个用多个进程模拟多张卡：3 个进程一起算出的更新、分数和读数与单进程一致，断点续跑和换进程数续跑也一致。
+- 完整流程（训练、断点续跑、评测、冒烟脚本、离线检索服务）只在 CPU 上用随机初始化的小模型跑通过（Planner 用的是同样结构的 MoE 小模型）。**没有在 GPU 上、也没有用真正的权重跑过**，显存和耗时都没有实测。DeepSeek 的搜索、打开网页和判分已经用真的 key 单独试过，都正常。离线检索的真实数据只核对过格式：1488 万个向量的顺序逐条对过，语料抽看了三个文件，整个索引没有真的建过。出错请把报错发回来，不要自己改代码绕过去。
+- **之前拉过代码的请先 `git pull`，再用原来的目录重跑一遍第 2 步的下载命令**（会多下约 170 GB，并更新 `paths.sh`）。2026-12-27 改了两件事：
+  - **训练数据从 BrowseComp-Plus 换成 OpenResearcher**，训练时搜的语料也换成它自带的 1488 万篇网页，检索从 BM25 换成向量检索。训练要从头开始，脚本会拒绝从旧存档续跑。以前下载的 BrowseComp-Plus 和 BM25 索引用不到了，可以删。
+  - **BrowseComp 从 300 题扩到全部 1,266 题**。评测的 prompt、轮数、搜索和判分都没有改，两个 baseline 已经跑完的 GAIA 127 题和 BrowseComp 300 题继续有效，每组只补其余 966 题，见 [BASELINES.md](BASELINES.md)。
 
 ## 一、跑主实验
 
-需要 6 张以上 80 GB 的卡（例如 A100 80 GB），有几张就用几张，建议 16 张；内存合计约 500 GB（多台机器时分摊），共享磁盘约 1 TB（模型和数据约 75 GB，续跑用的存档约 420 GB，写新存档时新旧并存），Python 3.10 或以上。这些是按参数量估算的，没有实测。磁盘不够就加 `EXTRA="--set save_every=0"`，不存档，但断了只能从头跑。
+需要 6 张以上 80 GB 的卡（例如 A100 80 GB），有几张就用几张，建议 16 张；内存合计约 500 GB（多台机器时分摊），共享磁盘约 1.1 TB（模型 84 GB，离线检索的索引 80 GB，续跑用的存档约 420 GB，写新存档时新旧并存），Python 3.10 或以上。这些是按参数量估算的，没有实测。磁盘不够就加 `EXTRA="--set save_every=0"`，不存档，但断了只能从头跑。
 
 **1. 装环境**
 
@@ -26,14 +28,14 @@ git clone https://github.com/yo666666yo/caesar-mas-ca.git && cd caesar-mas-ca
 pip install -r requirements.txt
 ```
 
-**2. 下载模型和数据**（共约 75 GB，其中 SearchSwarm-30B-A3B 占 61 GB；断了重跑同一条命令，已完成的会跳过）
+**2. 下载模型和数据**（共约 236 GB，最大的是语料的向量 122 GB 和 SearchSwarm-30B-A3B 61 GB；断了重跑同一条命令，已完成的会跳过）
 
 ```bash
 huggingface-cli login                              # 只有 GAIA 需要，先在它的页面上同意条款
 python scripts/download_assets.py --root /data/rolemas
 ```
 
-以前下载过的，用原来的目录再跑一遍 `python scripts/download_assets.py --root <原来的目录> --only swarm`，只补这一个模型，并更新 `paths.sh`。
+语料和向量下载完会在本机建成 80 GB 的索引，然后自动删掉下载的 152 GB，这期间最多占约 320 GB 磁盘。以前下载过模型的，用原来的目录再跑一遍同一条命令，只补缺的部分，并更新 `paths.sh`。
 
 **3. 填 key**：评测只要一个 DeepSeek key，联网搜索和判分都用它，训练不需要。可以直接 `export DEEPSEEK_API_KEY`，也可以把 key 放进权限 600 的文件，像下面这样只给路径。
 
@@ -49,7 +51,8 @@ nohup bash scripts/run_main.sh > main.log 2>&1 &           # 默认用这台机�
 
 - **只有训练机没有网**：先 `TRAIN_ONLY=1 bash scripts/run_main.sh`，再到能联网的机器上跑评测（第三节）。
 - **多卡怎么用**：每张卡一个进程，约八分之一的卡放 Planner，其余的放 Worker 和 Aggregator，生成和算 credit 时分头做；更新时所有卡一起训练，权重和优化器状态切开放。评测时题目分给所有卡，30B 的团队每两张卡一个程序。
-- **多台机器**：代码、模型、数据和 `RUNS` 放在共享目录，在每台机器上同时运行同一条命令，前面加上 `NODES=2 NODE_RANK=0`（第二台写 1）和 `MASTER_ADDR=<第一台的主机名>`。训练完只有第一台接着做评测。
+- **离线检索不用另外起**：训练脚本会先在同样的卡上启动检索服务（每台机器一个），等它就绪再开训，训练完自动关掉。索引和读查询的模型平均分在放 Worker 的卡上，16 张卡时每张约 3 GB，8 张卡时约 7 GB。日志在 `runs/search_*.log`。
+- **多台机器**：代码、模型、数据和 `RUNS` 放在共享目录，在每台机器上同时运行同一条命令，前面加上 `NODES=2 NODE_RANK=0`（第二台写 1）和 `MASTER_ADDR=<第一台的主机名>`。每台机器各起一个检索服务，都读共享目录里的索引。训练完只有第一台接着做评测。
 - **不到 6 张卡**：30B 放不下全参数训练，脚本会自动改用 LoRA 训练 Planner，最多用两张卡。这和论文的设置不同，不要用来出主表。
 - **换种子**：`SEED=2 bash scripts/run_main.sh`。
 - **先跑两个 baseline**：它们不用训练，可以现在就跑，`bash scripts/run_baselines.sh`，说明见 [BASELINES.md](BASELINES.md)。结果放在同一个目录，主脚本会跳过它们。
@@ -69,21 +72,22 @@ nohup bash scripts/run_main.sh > main.log 2>&1 &           # 默认用这台机�
 
 ### 下载的内容
 
-`download_assets.py` 下载全部模型和数据，固定训练题划分，并在本地建好 BM25 索引。只训练的话用 `--only base swarm bcp corpus index`。
+`download_assets.py` 下载全部模型和数据，按固定的题号取出训练题，并在本地建好离线检索的索引。只训练的话用 `--only base swarm questions embedder index`，只跑 baseline 用 `--only base swarm gaia browsecomp`。
 
 | 内容 | 下载地址 | 大小 | 环境变量 |
 |---|---|---|---|
 | Worker 的初始权重，也是冻结的 Aggregator：Qwen3-4B-Instruct-2507 | https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507 （[ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3-4B-Instruct-2507)） | 8.1 GB | `MODEL` |
 | Planner 的初始权重 SearchSwarm-30B-A3B | https://huggingface.co/SearchSwarm/SearchSwarm-30B-A3B | 61 GB | `SWARM` |
-| 题目 BrowseComp-Plus（830 题，加密） | https://huggingface.co/datasets/Tevatron/browsecomp-plus | 只取题目列，很小 | `BCP` |
-| BM25 语料（100,195 篇） | https://huggingface.co/datasets/Tevatron/browsecomp-plus-corpus | 1.8 GB | `BCP/corpus` |
-| BM25 索引 | 用上面的语料在本地建，见下 | 约 4 GB | `INDEX` |
+| 训练题 OpenResearcher-Dataset（6,102 题，用其中 2,937 题） | https://huggingface.co/datasets/OpenResearcher/OpenResearcher-Dataset | 只取题目和答案，很小 | `TRAIN` |
+| 离线语料 OpenResearcher-Corpus（14,878,084 篇网页） | https://huggingface.co/datasets/OpenResearcher/OpenResearcher-Corpus | 30 GB | 建进 `INDEX` |
+| 语料的向量 OpenResearcher-Indexes | https://huggingface.co/datasets/OpenResearcher/OpenResearcher-Indexes | 122 GB | 建进 `INDEX` |
+| 读查询的模型 Qwen3-Embedding-8B | https://huggingface.co/Qwen/Qwen3-Embedding-8B （[ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3-Embedding-8B)） | 15 GB | `EMBEDDER` |
 | GAIA validation | https://huggingface.co/datasets/gaia-benchmark/GAIA （需同意条款；或加 `--gaia-source modelscope`） | 0.1 MB | `GAIA` |
 | BrowseComp 原版（加密 CSV） | https://openaipublic.blob.core.windows.net/simple-evals/browse_comp_test_set.csv | 1.2 MB | `BC_CSV` |
 | **Ours 的权重** | **还没有**，要先训练，产物在 `runs/rolemas_s1/final_model/planner` 和 `.../worker` | | `OURS` |
 
-- **BM25**：检索用 `bm25s`，不需要 Java 或 Elasticsearch。单独重建：`python -m rolemas.tools build --corpus $BCP/corpus --out $INDEX`；试查：`python -m rolemas.tools query --index $INDEX "christopher nolan"`。在 1/7 的语料（14,314 篇）上实测建索引 17 秒、内存 2.6 GB，按比例估计全量几分钟、约 18 GB 内存。官方的 [browsecomp-plus-indexes](https://huggingface.co/datasets/Tevatron/browsecomp-plus-indexes) 是 Lucene 格式，这里用不了。
-- **训练题划分**：公开数据只有一个 830 题的 split，所以固定切成 747 训练 / 83 测试，题号在 `data/bcp_split_seed2027.json`。它和实验室服务器上 `browsecomp-plus-echo` 的划分题数相同、题目不同，**不要混用**：BrowseComp 的 300 题是按这份划分排除训练题的，混用时评测会报错退出。
+- **训练题**：OpenResearcher 的题目整理自 MiroVerse，16 个子集是同样的 6,102 道题配不同的轨迹，我们只用题目和答案，不用轨迹。`answer` 是标准答案，不是模型的输出：同一道题在 16 个子集里答案都相同，论文也写明生成轨迹的模型看不到它。**6,102 题里只有 2,937 题能用**，因为团队成绩是 Aggregator 给出标准答案原文的概率，答案太长就学不到东西。去掉的是：答案超过 5 个词的 2,613 题，不是英文的 344 题，数学公式 163 题，要读附件的 30 题，是非题 12 题，重复的 3 题。规则在 `rolemas/data.py: why_not`。用种子 2027 留出 64 题只做监控，其余 2,873 题训练，题号在 `data/openresearcher_split_seed2027.json`。它们和 BrowseComp 的 1,266 题、GAIA validation 的 165 题没有重复，下载脚本会再查一遍。
+- **离线检索**：语料的作者已经用 Qwen3-Embedding-8B 给每篇网页算好向量。我们取每个向量的前 1,024 维（原来 4,096 维，这个模型支持这样截短），和全部 1488 万篇逐一比较，不做近似。在 12,000 个公开向量上试过，完整向量下最近的那一篇，99.5% 仍在截短后的前 10 名里。返回给 Worker 的格式和联网搜索一样：网址、标题、和查询最相关的 120 个词。索引建好以后可以单独试：`python -m rolemas.corpus serve --index $INDEX --encoder $EMBEDDER`，另开一个窗口 `python -m rolemas.corpus query "director of inception"`。
 - **访问不了 huggingface.co** 时，先 `export HF_ENDPOINT=https://hf-mirror.com`（这条没有实测）。
 
 **key 只从环境变量读**，不出现在命令行参数、日志或仓库里；`.env` 已经在 `.gitignore` 里，`.env.example` 只有变量名。
@@ -135,11 +139,11 @@ nohup bash scripts/run_main.sh > main.log 2>&1 &           # 默认用这台机�
 ### 单测和冒烟测试（可选，主实验不需要）
 
 ```bash
-python -m unittest discover -s tests -t .          # 121 个单测，约一分钟，不下载东西
-bash scripts/smoke.sh 0
+python -m unittest discover -s tests -t .          # 133 个单测，约一分钟，不下载东西
+bash scripts/smoke.sh                              # 全部显卡，和正式训练走同样的路；也可以写 0,1,2,3,4,5,6,7
 ```
 
-`smoke.sh` 全程离线、不需要 key，A100 上预计一小时以内：2 次更新（每次 2 题 × 2 条根轨迹，最多 4 轮，中间存一次状态），然后在 4 道 BrowseComp-Plus 测试题上各做一次按计划执行、不拆解对照和按预期单读分剪枝的评测。最后打印 `smoke test passed`。
+`smoke.sh` 全程离线、不需要 key，预计一小时以内：启动离线检索，做 2 次更新（每次 2 题 × 2 条根轨迹，最多 4 轮，中间存一次状态），然后在 4 道监控题上各做一次按计划执行、不拆解对照和按预期单读分剪枝的评测。最后打印 `smoke test passed`。
 
 **请留意一个数**，脚本在它不正常时会打印 NOTE，请把数字和 `samples.jsonl` 里的几条回复发回来：
 
@@ -151,21 +155,22 @@ bash scripts/smoke.sh 0
 bash scripts/run_train.sh all "1 2 3" &        # 全部显卡，种子 1、2、3 依次跑；也可以写 0,1,2,3,4,5,6,7
 ```
 
-等价的单条命令（16 张卡）：
+等价的两条命令（16 张卡，第一条打印 `ready` 以后再运行第二条）：
 
 ```bash
+python -m rolemas.corpus serve --index $INDEX --encoder $EMBEDDER &
 torchrun --standalone --nproc_per_node 16 -m rolemas.train --planner-model $SWARM --worker-model $MODEL --out runs/rolemas_s1 --seed 1 \
-    --train-kind bcp --train-data $BCP --search bm25 --index $INDEX --offload
+    --train-data $TRAIN/train.jsonl --dev-data $TRAIN/monitor.jsonl --index 127.0.0.1:8765 --offload
 ```
 
 Aggregator 默认用 `--worker-model` 那份权重另外加载一份，要换就加 `--aggregator-model`。
 
-- 默认每条曲线 90 次更新，每次 8 题，每题 4 条根轨迹，每条最多分叉一次、最多 20 轮。
+- 默认每条曲线 90 次更新，每次 8 题，每题 4 条根轨迹，每条最多分叉一次、最多 20 轮。也就是一次训练用到 2,873 题里随机的 720 题。
 - **Planner 和 Worker 都训练全部参数**，lr 1e-6。fp32 主权重和 AdamW 状态按层切开，每个进程保管一份，放在内存里；更新时一层一层地拼到显卡上算。
 - **存档**可以换卡数续跑，例如 16 张卡存的档用 8 张卡接着跑。
-- **按参数量估算的资源（没有实测）**：显存，放 Planner 的卡 61 GB 权重加约 10 GB 的 KV cache，放 Worker 的卡 16 GB 权重加最多约 30 GB 的 KV cache；更新 Planner 时每张卡约 180 GB 除以卡数，再加 16 GB 和约 20 GB 的激活。内存，两个模型的主权重和优化器合计约 420 GB，每个进程另加几 GB 的 BM25 索引。
-- 断了重跑同一条命令：每 10 次更新存一次完整状态（两个模型、优化器、β 的历史、分桶校准），从存档续跑；配置或算法和存档时不一样就拒绝续跑，并说出是哪几项。某个模型出现非有限的损失或梯度时只跳过它这一次更新；连续三次更新都有这种情况就停止并写 `stopped.json`。
-- 训练用 BrowseComp-Plus 的 747 道训练题和本地 BM25。83 道测试题每 30 次更新用规则判分看一次（`dev.jsonl`），只是监控，不用来挑 checkpoint。
+- **按参数量估算的资源（没有实测）**：显存，放 Planner 的卡 61 GB 权重加约 10 GB 的 KV cache，放 Worker 的卡 16 GB 权重加最多约 30 GB 的 KV cache，再加离线检索的一份（索引 30 GB 和 16 GB 的模型，除以这些卡的张数）；更新 Planner 时每张卡约 180 GB 除以卡数，再加 16 GB 和约 20 GB 的激活。内存，两个模型的主权重和优化器合计约 420 GB；语料的正文留在磁盘上，用到哪篇读哪篇。
+- 断了重跑同一条命令：每 10 次更新存一次完整状态（两个模型、优化器、β 的历史、分桶校准），从存档续跑；训练题、配置或算法和存档时不一样就拒绝续跑，并说出是哪几项。某个模型出现非有限的损失或梯度时只跳过它这一次更新；连续三次更新都有这种情况就停止并写 `stopped.json`。
+- 64 道监控题每 30 次更新用规则判分看一次（`dev.jsonl`），只是监控，不用来挑 checkpoint。
 - 消融：`NAME=two_rounds EXTRA="--config configs/ablations/two_rounds.json" bash scripts/run_train.sh all "1 2 3"`，配置见第五节。
 
 每条曲线的输出在 `runs/<name>_s<seed>/`：`config.json`、`log.jsonl`（每次更新的最终成绩和第一轮成绩、轮数和结束原因、β、分桶校准、报告的核查结果、写 nothing found 的报告占多少、候选答案写错的占多少、写错之后 Planner 马上停下的占多少、读数和实际贡献的相关、预期和实际单读分的相关、Worker 的步数和对话长度、token 和耗时）、`dev.jsonl`、`samples.jsonl`（每 5 次更新存一条根轨迹，分叉过的存两条，含每一步的读数和 credit）、`final_model/planner` 和 `final_model/worker`（两个完整模型，约 61 GB 和 8 GB；不到 6 张卡时 Planner 只存 LoRA 的小矩阵，约 0.5 GB，用的时候配上原版 SearchSwarm）。
@@ -189,16 +194,14 @@ source /data/rolemas/paths.sh
 export OURS=$PWD/runs/rolemas_s1/final_model
 export DEEPSEEK_KEY_FILE=...                            # 或者直接 export DEEPSEEK_API_KEY
 
-# BrowseComp 的 300 题已经固定在 data/browsecomp_eval300_seed2027.json 里，不用再抽
-
-bash scripts/run_eval.sh          # 全部显卡；3 个系统 × 2 个基准 ×（按计划执行 + 不拆解对照），最后打印主表
+bash scripts/run_eval.sh          # 全部显卡；3 个系统，GAIA 和 BrowseComp，按计划执行和不拆解对照，最后打印主表
 ```
 
 单条命令的写法见 `python -m rolemas.evaluate -h`。几点说明：
 
 - **多轮带来多少**：如果强制在第 1、2、4、8 轮停下，团队当时的答案也会判分（`greedy_accuracy_after_round`），`greedy_rounds` 里有平均轮数、结束原因，以及从第 1 轮到最后由错改对、由对改错的题数。`collect_results.py` 会打印每个系统的这条曲线。
 - **GAIA**：validation 里没有附件的 127 题（Level 1/2/3 为 42/66/19），联网搜索，分 Level 报告。主指标是 DeepSeek 判分，同时保留 GAIA 官方的 quasi-exact match（`greedy_accuracy_rule`）。
-- **BrowseComp**：原版 1,266 题里随机取 300 题，种子 2027。BrowseComp-Plus 的 830 题全部来自 BrowseComp，所以先去掉 747 道训练题，再从剩下的 519 题里抽，去掉了多少题记在 JSON 的 `excluded_as_training_overlap` 里。抽取用 `sha256("<seed>:<行号>")` 排序，不依赖 Python 版本。JSON 里只有种子和官方 CSV 的行号，没有解密后的题目。判分用 BrowseComp 官方的 grader 模板，模型是 DeepSeek（默认 `deepseek-v4-pro`，`--judge-model` 可改）。
+- **BrowseComp**：主表用原版全部 1,266 题，分两次评测：`browsecomp` 是固定的 300 题，`browsecomp_rest` 是其余 966 题，`collect_results.py` 合成一个数（`BC` 一列；只有 300 题时这一列空着，看 `BC-300`）。分开是因为 baseline 的 300 题早就跑完了，而且消融、角色互换表和不拆解对照只用这 300 题：跑消融时加 `BENCHES="gaia browsecomp"`。300 题的行号在 `data/browsecomp_eval300_seed2027.json`，文件里没有解密后的题目。判分用 BrowseComp 官方的 grader 模板，模型是 DeepSeek（默认 `deepseek-v4-pro`，`--judge-model` 可改）。
 - **SearchSwarm 不开思考**：三组 Planner 用同一段 prompt，都直接写计划，每轮生成上限都是 256 token，和训练时一致。
 - **不拆解对照**（`--mode control`）：每一轮 Planner 照常写计划，只取它的行数 n，然后派 n 个 Worker 各自直接搜原题，步数上限相同；写 DONE 就不派。它只用于评估时的附加分析（论文附录），训练时不用。
 - **推理时剪枝**：`--planner-model $OURS/planner --worker-model $OURS/worker --aggregator-model $MODEL --prune-threshold <阈值>`，预期单读分低于阈值的子任务不执行（每份计划至少留最高的一行）。读数是训练出来的，所以 Worker 模型要用我们的 checkpoint。`result.json` 的 `greedy_cost` 里有每题实际执行的 Worker 数、工具调用数、每个 Worker 的步数和对话长度、各角色的生成 token 数。
@@ -246,9 +249,10 @@ bash scripts/run_eval.sh          # 全部显卡；3 个系统 × 2 个基准 ×
 | 初始模型 | `--planner-model`、`--worker-model` | Planner：SearchSwarm-30B-A3B；Worker：Qwen3-4B-Instruct-2507；都训练全部参数 |
 | Aggregator | `--aggregator-model` | Qwen3-4B-Instruct-2507，冻结，greedy |
 | 生成时 KV cache 的大小（Worker 和 Aggregator；Planner）；训练时一个 micro-batch 的大小 | `gen_tokens`、`planner_gen_tokens`、`train_tokens` | 200,000；100,000；16,384 token（只影响显存和速度） |
-| 训练数据 | — | BrowseComp-Plus 训练集 747 题，本地 BM25（语料 100,195 篇） |
+| 训练数据 | — | OpenResearcher 的 2,873 题，另留 64 题监控 |
+| 训练时的检索 | `rolemas/corpus.py` | OpenResearcher 的 14,878,084 篇网页；Qwen3-Embedding-8B 的向量，取前 1,024 维，逐一比较 |
 | GAIA 子集 | — | validation 无附件题，127 题，联网搜索 |
-| BrowseComp 子集 | `--n`、`--subset-seed` | 300 题，种子 2027，先排除训练题 |
+| BrowseComp | `--subset`、`--rest` | 主表全部 1,266 题；消融用固定的 300 题（种子 2027） |
 | 判分 | — | DeepSeek（`deepseek-v4-pro`），BrowseComp 官方 grader 模板 |
 | 搜索（评测） | `--search` | DeepSeek 的 [Search 和 Fetch 接口](https://api-docs.deepseek.com/guides/search/)；每条结果显示接口按 query 从网页里摘出的原文句子，最多 120 词 |
 
@@ -306,10 +310,11 @@ rolemas/
   shards.py       多卡：全参数训练，权重、梯度和优化器状态切开放在所有卡上（torch）
   lora.py         不到 6 张卡时 Planner 的 LoRA（torch）
   train.py        训练入口        evaluate.py  评测入口
-  tools.py        联网搜索 / 本地 BM25         data.py  数据集      judge.py  判分
+  tools.py        联网搜索，离线检索的客户端    data.py  数据集      judge.py  判分
+  corpus.py       训练时的离线检索：建索引、检索服务
   config.py       全部超参          runtime.py、policy_batches.py、stats.py  小工具
 configs/          default.json 和消融配置
 scripts/          run_main.sh（主实验一条命令）、run_baselines.sh（只跑两个 baseline）、download_assets.py、smoke.sh、run_train.sh、
-                  run_eval.sh、collect_results.py、prepare_browsecomp.py
-tests/            CPU 单测（121 个，其中 28 个需要 torch）
+                  run_eval.sh、collect_results.py
+tests/            CPU 单测（133 个，其中 29 个需要 torch）
 ```

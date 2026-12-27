@@ -14,6 +14,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from .sequences import Conversation
 
 PATIENCE = timedelta(hours=6)       # how long a process waits for the others
+CREW_FROM = 6                       # GPUs from which on a training is divided among them; with fewer the 30B Planner does not fit
+
+
+def planners(size: int) -> int:
+    """How many processes hold the Planner: the first ones."""
+    return max(1, round(size / 8))
 
 
 class Crew:
@@ -29,8 +35,8 @@ class Crew:
             torch.cuda.set_device(self.device)
         dist.init_process_group("nccl" if cuda else "gloo", timeout=PATIENCE)
         self.talk = dist.new_group(backend="gloo", timeout=PATIENCE)            # for Python objects, through CPU memory
-        planners = max(1, round(self.size / 8))
-        self.holds = {"planner": list(range(planners)), "worker": list(range(planners, self.size))}
+        n = planners(self.size)
+        self.holds = {"planner": list(range(n)), "worker": list(range(n, self.size))}
         self.holds["aggregator"] = self.holds["worker"]
 
     @property
