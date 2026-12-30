@@ -15,7 +15,7 @@
 | `browsecomp_rest_qwen3_decompose` | BrowseComp，其余 966 题 | Qwen3-4B-Instruct-2507 | Qwen3-4B-Instruct-2507 |
 | `browsecomp_rest_swarm_decompose` | BrowseComp，其余 966 题 | SearchSwarm-30B-A3B | Qwen3-4B-Instruct-2507 |
 
-**前四次已经跑完的话（2026-12-25 跑完过一次），只需要补后两次。** 那四次的结果继续有效，不要重跑：代码更新后评测的 prompt、轮数、搜索和判分都没有变。补的时候 `$RESULTS` 和 `$CACHE` 必须是原来那两个目录，脚本看到已有的结果会自己跳过。**补题要花钱，开始之前先向负责人确认可以开始。**
+**前四次已经跑完的话（2026-12-25 跑完过一次），只需要补后两次。** 那四次的结果继续有效，不要重跑：代码更新后评测的 prompt、轮数、搜索和判分都没有变。补的时候 `$RESULTS` 和 `$CACHE` 必须是原来那两个目录，脚本看到已有的结果会自己跳过。2026-12-30 已经确认前四次的结果没有搜索泄漏，可以直接补。
 
 全部是推理：Worker 通过 DeepSeek 的搜索接口联网搜索，答案由 DeepSeek 判分。一个脚本依次跑完并打印结果表。
 

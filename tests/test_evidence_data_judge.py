@@ -119,17 +119,57 @@ class OpenResearcherTest(unittest.TestCase):
         self.assertEqual(Config().dev_questions, len(monitor))
 
 
+def script(name):
+    """A program of scripts/ as a module."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, "scripts", name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class RequestLimitTest(unittest.TestCase):
+    def test_the_limit_follows_from_what_is_finished(self):
+        limit = script("request_limit").limit
+        with tempfile.TemporaryDirectory() as d:
+            cache = os.path.join(d, "cache")
+            os.mkdir(cache)
+
+            def finished(name, n, requests):
+                os.makedirs(os.path.join(d, name + "_decompose"))
+                with open(os.path.join(d, name + "_decompose", "result.json"), "w") as f:
+                    json.dump({"n_questions": n, "tool_stats": {"search_requests": requests, "open_requests": n, "cache_hits": 9}}, f)
+            for i in range(5):
+                open(os.path.join(cache, "{}.json".format(i)), "w").close()
+            open(os.path.join(cache, "a.page"), "w").close()                    # the text of a hit, no request of its own
+            both = ("qwen3", "swarm")
+            self.assertEqual(limit(d, cache, both), (100005, 5, None))
+            finished("gaia_qwen3", 127, 127 * 9)
+            finished("browsecomp_qwen3", 300, 300 * 19)
+            self.assertEqual(limit(d, cache, both), (100005, 5, None))           # nothing is known about the other team
+            finished("browsecomp_swarm", 300, 300 * 29)
+            finished("gaia_swarm", 127, 127 * 4)
+            need = 966 * 20 + 966 * 30
+            self.assertEqual(limit(d, cache, both), (int(5 + 1.5 * need) + 1000, 5, need))
+            need = 127 * 5 + (300 + 966) * 30                                   # our team is taken to be like the one it starts from
+            self.assertEqual(limit(d, cache, ("ours",)), (int(5 + 1.5 * need) + 1000, 5, need))
+            finished("browsecomp_rest_swarm", 966, 966 * 9)
+            finished("browsecomp_ours", 300, 300 * 39)
+            need = 127 * 40 + 966 * 40                                          # its own finished evaluations are better known
+            self.assertEqual(limit(d, cache, ("ours",))[2], need)
+            self.assertEqual(limit(d, cache, ("swarm",)), (1005, 5, 0))
+            self.assertEqual(limit(d, os.path.join(d, "none"), ("swarm",)), (1000, 0, 0))
+
+
 class TableTest(unittest.TestCase):
     def test_the_two_parts_of_browsecomp_are_put_together(self):
         import contextlib
-        import importlib.util
         import io
         import sys
         from unittest.mock import patch
 
-        spec = importlib.util.spec_from_file_location("collect", os.path.join(ROOT, "scripts", "collect_results.py"))
-        collect = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(collect)
+        collect = script("collect_results")
         with tempfile.TemporaryDirectory() as d:
             def result(name, n, accuracy, rounds):
                 os.makedirs(os.path.join(d, name))

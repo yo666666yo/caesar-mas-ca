@@ -6,12 +6,12 @@
 - **Worker** 从 Qwen3-4B-Instruct-2507 出发，用我们的 Worker credit 训练（全部参数）。
 - **Aggregator** 是一份冻结的 Qwen3-4B-Instruct-2507，不训练。所有对比的团队都用同一份，团队成绩也由它算。
 
-这个仓库只放主实验：两种 credit 的训练，以及 GAIA / BrowseComp 上三组团队的对比评测。**跑实验只需要看第一节。只跑两个 baseline 的话看 [BASELINES.md](BASELINES.md)，那份说明可以直接发给别的 agent。**
+这个仓库只放主实验：两种 credit 的训练，以及 GAIA / BrowseComp 上三组团队的对比评测。**交给别的 agent 跑剩下的主实验，直接发 [HANDOFF.md](HANDOFF.md)**：它写了 2026-12-30 时还剩什么、怎么跑、出错怎么办。自己跑实验看第一节；只跑两个 baseline 看 [BASELINES.md](BASELINES.md)。
 
 **现状**
 
 - 我们的方法还没有训练过。两个 baseline 已经跑完 GAIA 的 127 题和 BrowseComp 的 300 题（2026-12-25），BrowseComp 其余 966 题还没有跑。仓库里没有结果数字。
-- 单测共 133 个，含依赖 torch 的 29 个，全部通过。其中 2 个用多个进程模拟多张卡：3 个进程一起算出的更新、分数和读数与单进程一致，断点续跑和换进程数续跑也一致。
+- 单测共 134 个，含依赖 torch 的 29 个，全部通过。其中 2 个用多个进程模拟多张卡：3 个进程一起算出的更新、分数和读数与单进程一致，断点续跑和换进程数续跑也一致。
 - 完整流程（训练、断点续跑、评测、冒烟脚本、离线检索服务）只在 CPU 上用随机初始化的小模型跑通过（Planner 用的是同样结构的 MoE 小模型）。**没有在 GPU 上、也没有用真正的权重跑过**，显存和耗时都没有实测。DeepSeek 的搜索、打开网页和判分已经用真的 key 单独试过，都正常。离线检索的真实数据只核对过格式：1488 万个向量的顺序逐条对过，语料抽看了三个文件，整个索引没有真的建过。出错请把报错发回来，不要自己改代码绕过去。
 - **之前拉过代码的请先 `git pull`，再用原来的目录重跑一遍第 2 步的下载命令**（会多下约 170 GB，并更新 `paths.sh`）。2026-12-27 改了两件事：
   - **训练数据从 BrowseComp-Plus 换成 OpenResearcher**，训练时搜的语料也换成它自带的 1488 万篇网页，检索从 BM25 换成向量检索。训练要从头开始，脚本会拒绝从旧存档续跑。以前下载的 BrowseComp-Plus 和 BM25 索引用不到了，可以删。
@@ -47,7 +47,7 @@ export DEEPSEEK_KEY_FILE=...
 nohup bash scripts/run_main.sh > main.log 2>&1 &           # 默认用这台机器上的全部显卡；只用一部分就写 0,1,2,3,4,5,6,7
 ```
 
-它先训练我们的团队，再在 GAIA 和 BrowseComp 上评测三个团队并打印主表，除此之外不跑任何别的东西。中途断了就再跑同一条命令，做完的部分会跳过，训练从最近的存档接着跑。
+它先训练我们的团队，再在 GAIA 和 BrowseComp 上评测三个团队并打印主表，除此之外不跑任何别的东西。已经有结果的评测会跳过；baseline 正在别处同时跑的话，前面加上 `SYSTEMS=ours`，只评测我们的团队。中途断了就再跑同一条命令，做完的部分会跳过，训练从最近的存档接着跑。
 
 - **只有训练机没有网**：先 `TRAIN_ONLY=1 bash scripts/run_main.sh`，再到能联网的机器上跑评测（第三节）。
 - **多卡怎么用**：每张卡一个进程，约八分之一的卡放 Planner，其余的放 Worker 和 Aggregator，生成和算 credit 时分头做；更新时所有卡一起训练，权重和优化器状态切开放。评测时题目分给所有卡，30B 的团队每两张卡一个程序。
@@ -139,7 +139,7 @@ nohup bash scripts/run_main.sh > main.log 2>&1 &           # 默认用这台机�
 ### 单测和冒烟测试（可选，主实验不需要）
 
 ```bash
-python -m unittest discover -s tests -t .          # 133 个单测，约一分钟，不下载东西
+python -m unittest discover -s tests -t .          # 134 个单测，约一分钟，不下载东西
 bash scripts/smoke.sh                              # 全部显卡，和正式训练走同样的路；也可以写 0,1,2,3,4,5,6,7
 ```
 
@@ -315,6 +315,6 @@ rolemas/
   config.py       全部超参          runtime.py、policy_batches.py、stats.py  小工具
 configs/          default.json 和消融配置
 scripts/          run_main.sh（主实验一条命令）、run_baselines.sh（只跑两个 baseline）、download_assets.py、smoke.sh、run_train.sh、
-                  run_eval.sh、collect_results.py
-tests/            CPU 单测（133 个，其中 29 个需要 torch）
+                  run_eval.sh、collect_results.py、request_limit.py
+tests/            CPU 单测（134 个，其中 29 个需要 torch）
 ```
