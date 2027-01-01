@@ -5,7 +5,9 @@ were evaluated on them. A search for the words of a question finds these pages, 
 the evaluation (tools.py) drops a page, before the hits that a Worker sees are chosen, if
 
     address    it is in data/leak_sources.txt: Hugging Face as a whole, single repositories, papers that print questions, ...
-    question   its text has a good part of one question: at least SHARE of the pieces of 8 words in a row that the question consists of.
+    question   its text has a good part of one question: at least SHARE of the pieces of 8 words in a row that the question consists of,
+    name       it mentions BrowseComp. No question is about it, and such pages print questions also in translation or in other words, which
+               the pieces do not find.
 
 The questions themselves are not in the repository, only a number for each piece (data/leak_questions.json, from all 1,266 questions of
 BrowseComp and all 165 of the validation set of GAIA). Pieces that lie in a long quotation do not count: the page that is quoted has them
@@ -39,6 +41,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 DATA = Path(__file__).resolve().parent.parent / "data"
 PIECE = 8               # words in a row
 SHARE, LEAST = 0.3, 3   # of the pieces of a question; of short questions at least so many, or all
+NAME = re.compile(r"b ?rowse(?:c ?omp|[\s_*\-\u2010-\u2015]{1,3}c ?omp(?![a-z]))", re.I)      # also as "B ROWSE C OMP", as PDF files have it
 QUOTED = re.compile(r'"([^"]{40,})"|\u201c([^\u201d]{40,})\u201d|\u2018([^\u2019]{40,})\u2019')
 
 
@@ -121,8 +124,12 @@ class LeakFilter:
         return found[best] >= self.need[best], found[best], round(found[best] / self.size[best], 3)
 
     def reason(self, url: str, *texts: Optional[str]) -> str:
-        """Why a page must not be shown: "address", "question", or "" if it may."""
-        return "address" if self.address(url) else "question" if self.closest(*texts)[0] else ""
+        """Why a page must not be shown: "address", "question", "name", or "" if it may."""
+        if self.address(url):
+            return "address"
+        if self.closest(*texts)[0]:
+            return "question"
+        return "name" if any(NAME.search(t) for t in texts if t) else ""
 
 
 def read_sources(text: str) -> List[str]:
@@ -134,7 +141,7 @@ def read_sources(text: str) -> List[str]:
 def the_filter() -> LeakFilter:
     """The one that all evaluations use."""
     questions, sources = (DATA / "leak_questions.json").read_text(), (DATA / "leak_sources.txt").read_text()
-    rule = [PIECE, SHARE, LEAST, json.loads(questions), read_sources(sources)]
+    rule = [PIECE, SHARE, LEAST, json.loads(questions), read_sources(sources), NAME.pattern]
     return LeakFilter((decode(q) for q in rule[3]["questions"]), rule[4], hashlib.sha256(json.dumps(rule).encode()).hexdigest()[:8])
 
 

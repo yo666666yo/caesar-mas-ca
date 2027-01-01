@@ -51,6 +51,15 @@ class RuleTest(unittest.TestCase):
         for url in good:
             self.assertEqual(FILTER.reason(url), "", url)
 
+    def test_pages_that_name_the_benchmark(self):
+        for text in ("\u5728 BrowseComp \u4e0a\u7684\u6837\u4f8b\uff1a\u95ee\u9898\u2026\u771f\u5b9e\u503c\uff1aHay-on-Wye", "results on browsecomp-plus", "BROWSE-COMP", "Browse Comp.", "the B ROWSE C OMP\ntasks",
+                     "Browse-\nComp", "browse_comp_test_set", "**Browse**Comp"):
+            self.assertEqual(FILTER.reason("https://a.org/x", "title", text), "name", text)
+            self.assertEqual(FILTER.reason("https://a.org/x", text), "name", text)
+        for text in ("Browse companies", "browse compatible parts", "Browse computers", "browse the competition", "browser comparison", "to browse. Comp 2"):
+            self.assertEqual(FILTER.reason("https://a.org/x", text), "", text)
+        self.assertEqual(FILTER.reason("https://a.org/x", "BrowseComp: " + QUESTION), "question")       # then the other parts of the page are dropped too
+
     def test_the_files_of_the_repository(self):
         f = L.the_filter()
         self.assertEqual(len(f.size), 1266 + 165)
@@ -96,7 +105,8 @@ class SearchTest(unittest.TestCase):
             for _ in range(2):                                  # the second time from the cache
                 self.assertEqual([h["docid"] for h in web.search(["q"], 3)[0]], ["https://c.org/1", "https://c.org/2", "https://c.org/3"])
             self.assertEqual({k: n for k, n in web.stats.items() if "dropped" in k},
-                             {"searches_with_dropped_hits": 2, "dropped_hits_address": 2, "dropped_hits_question": 4, "dropped_hits_page": 2, "dropped_pages": 0})
+                             {"searches_with_dropped_hits": 2, "dropped_hits_address": 2, "dropped_hits_question": 4, "dropped_hits_page": 2,
+                              "dropped_hits_name": 0, "dropped_pages": 0})
             self.assertEqual(web.stats["search_requests"], 1)
             self.assertFalse(any("Name the small town" in f.read_text() for f in web.cache.iterdir()))
 
@@ -120,6 +130,14 @@ class SearchTest(unittest.TestCase):
         self.assertEqual((self.asked, v1.stats["dropped_pages"]), (["https://c.org/log", "https://c.org/good"], 4))
         self.assertEqual([(text, e["outcome"], e.get("dropped")) for text, e in v2.open_logged(ids[1:], 9)],
                          [(None, "unavailable", "question"), ("nothing special here", "page", None)])
+
+    def test_the_name_in_a_hit_or_a_page(self):
+        self.results = [self.hit("https://c.org/1", "word " * 2000 + "BrowseComp"), self.hit("https://c.org/2", summary="browse-comp"), self.hit("https://c.org/3")]
+        self.pages = {"https://c.org/log": "a sample of BrowseComp"}
+        for web in self.both():
+            self.assertEqual([h["docid"] for h in web.search(["q"], 3)[0]], ["https://c.org/3"])
+            self.assertEqual(web.stats["dropped_hits_name"], 2)
+            self.assertEqual(web.open(["https://c.org/log"], 9), [None])
 
     def test_an_answer_of_another_filter_is_not_used(self):
         self.results = [self.hit("https://c.org/1")]
