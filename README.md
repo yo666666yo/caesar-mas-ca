@@ -11,7 +11,7 @@
 **现状**
 
 - 我们的方法还没有训练过。两个 baseline 已经跑完 GAIA 的 127 题和 BrowseComp 的 300 题（2026-12-25），BrowseComp 其余 966 题还没有跑。仓库里没有结果数字。
-- 单测共 134 个，含依赖 torch 的 29 个，全部通过。其中 2 个用多个进程模拟多张卡：3 个进程一起算出的更新、分数和读数与单进程一致，断点续跑和换进程数续跑也一致。
+- 单测共 149 个，含依赖 torch 的 32 个，全部通过。其中 2 个用多个进程模拟多张卡：3 个进程一起算出的更新、分数和读数与单进程一致，断点续跑和换进程数续跑也一致。
 - 完整流程（训练、断点续跑、评测、冒烟脚本、离线检索服务）只在 CPU 上用随机初始化的小模型跑通过（Planner 用的是同样结构的 MoE 小模型）。**没有在 GPU 上、也没有用真正的权重跑过**，显存和耗时都没有实测。DeepSeek 的搜索、打开网页和判分已经用真的 key 单独试过，都正常。离线检索的真实数据只核对过格式：1488 万个向量的顺序逐条对过，语料抽看了三个文件，整个索引没有真的建过。出错请把报错发回来，不要自己改代码绕过去。
 - **之前拉过代码的请先 `git pull`，再用原来的目录重跑一遍第 2 步的下载命令**（会多下约 170 GB，并更新 `paths.sh`）。2026-12-27 改了两件事：
   - **训练数据从 BrowseComp-Plus 换成 OpenResearcher**，训练时搜的语料也换成它自带的 1488 万篇网页，检索从 BM25 换成向量检索。训练要从头开始，脚本会拒绝从旧存档续跑。以前下载的 BrowseComp-Plus 和 BM25 索引用不到了，可以删。
@@ -139,7 +139,7 @@ nohup bash scripts/run_main.sh > main.log 2>&1 &           # 默认用这台机�
 ### 单测和冒烟测试（可选，主实验不需要）
 
 ```bash
-python -m unittest discover -s tests -t .          # 134 个单测，约一分钟，不下载东西
+python -m unittest discover -s tests -t .          # 149 个单测，约一分钟，不下载东西
 bash scripts/smoke.sh                              # 全部显卡，和正式训练走同样的路；也可以写 0,1,2,3,4,5,6,7
 ```
 
@@ -207,6 +207,36 @@ bash scripts/run_eval.sh          # 全部显卡；3 个系统，GAIA 和 Browse
 - **推理时剪枝**：`--planner-model $OURS/planner --worker-model $OURS/worker --aggregator-model $MODEL --prune-threshold <阈值>`，预期单读分低于阈值的子任务不执行（每份计划至少留最高的一行）。读数是训练出来的，所以 Worker 模型要用我们的 checkpoint。`result.json` 的 `greedy_cost` 里有每题实际执行的 Worker 数、工具调用数、每个 Worker 的步数和对话长度、各角色的生成 token 数。
 - 搜索结果按请求内容缓存在 `$CACHE`，所有系统共用一个目录，同一个 query 看到的网页就是同一份，重跑不会再发请求。
 - 解码是 greedy；`--samples 4` 另加 4 次采样（avg@4、pass@4）。
+
+### v2 评测规程（可选，默认还是 v1）
+
+2026-12-25 那次 baseline 用的不是仓库里的规程，而是改过的一套，结果文件里写着 `"protocol": "numbered-web-v2"`，这里叫 v2。主表最后用哪一套还没定。`scripts/` 里的评测默认是 v1，前面加上 `PROTOCOL=v2` 就换成 v2，例如：
+
+```bash
+PROTOCOL=v2 RESULTS=<新的结果目录> nohup bash scripts/run_baselines.sh > baselines_v2.log 2>&1 &
+PROTOCOL=v2 RESULTS=<同一个目录> SYSTEMS=ours OURS=... MODES=decompose bash scripts/run_eval.sh
+```
+
+直接运行 `python -m rolemas.evaluate` 时加 `--numbered-web-v2`。key 和 v1 一样，只要 DeepSeek 的。
+
+| | v1 | v2 |
+|---|---|---|
+| Planner 写计划 | 随便写，没有编号行就按结束处理 | 生成时逐 token 限制，只能写出编号行或 `DONE`（`plan_format.py`） |
+| 一轮下来没有新发现 | 照常进入下一轮 | 告诉 Planner 没有新发现；连续两轮没有，或者又派了做过的任务，就另开一段对话，让它选 `DONE`，或者 `MORE` 加新的计划（`team.py: progress_note, stalled, review_messages`） |
+| Worker 看到的搜索结果 | 用网址标记 | 用 `[1]`、`[2]` 编号，写 `<open>2</open>` 打开；编号在同一个 Worker 的多次搜索之间不变 |
+| Worker 的提示词 | — | 多一段怎么用编号、怎么写引文 |
+
+轮数、每轮 Worker 数、步数、长度上限、Aggregator、搜索服务、判分都不变。
+
+- **打开网页**（`tools.py: NumberedDeepSeekTools.page`）：搜索结果自带正文就直接用；没有就用 DeepSeek 的 Fetch；Fetch 打不开的，再用 Search 找同一个网址。要换成别的服务，只改这一个方法。搜索和网页的缓存与 v1 通用。
+- **不能混用**：同一张表里的团队要用同一套规程、同一个搜索服务。`$RESULTS` 里已经有别的规程或别的搜索跑出来的结果时，脚本会停下来；确实要混就加 `MIXED=1`，表格下面会写明哪些不能互相比。2026-12-25 那次的搜索走的是阿里百炼（记录在 `bailian-v2/`），和这里的 v2 也不是同一个搜索服务。
+- v2 只支持 greedy，不能加 `--samples`、`--planner-thinking` 和 `--planner-max-new`。
+- **训练还是 v1 的格式**：训练时 Worker 看到的搜索结果用网址标记，Planner 写什么不受限制。主表如果定了用 v2，训练时两种角色看到的格式最好也跟着改，不然训练和评测的提示词不一样。
+- 不拆解对照（`--mode control`）没有用 v2 跑过。对照里每一轮派的都是同一句话，v2 会把它当成重复任务，一轮没有新发现就去问 Planner 要不要停。
+
+和那次作业的代码对比过：接同样的假搜索服务、用同样的模型，GAIA 和 BrowseComp 各两组，轨迹、得分和统计逐字相同。v1 的输出也和加入 v2 之前逐字相同。
+
+### 结果文件
 
 每次评测输出 `result.json`、`per_question.json` 和完整轨迹 `<bench>_greedy.jsonl`。`python scripts/collect_results.py results` 重新打印主表。
 
@@ -305,6 +335,7 @@ rolemas/
   sequences.py    对话按 token 保存；训练样本的格式
   policy.py       模型：前向打分、读数、裁剪目标的更新（torch）
   decoding.py     多轮生成和 KV cache（torch）
+  plan_format.py  v2 评测时把 Planner 的生成限制成编号行或 DONE（torch）
   experts.py      让 30B 的 MoE 层在逐 token 生成时快一些（torch）
   crew.py         多卡：把生成、打分、读数分给各个进程，再交换结果
   shards.py       多卡：全参数训练，权重、梯度和优化器状态切开放在所有卡上（torch）
@@ -316,5 +347,6 @@ rolemas/
 configs/          default.json 和消融配置
 scripts/          run_main.sh（主实验一条命令）、run_baselines.sh（只跑两个 baseline）、download_assets.py、smoke.sh、run_train.sh、
                   run_eval.sh、collect_results.py、request_limit.py
-tests/            CPU 单测（134 个，其中 29 个需要 torch）
+tests/            CPU 单测（149 个，其中 32 个需要 torch）
+bailian-v2/       2026-12-25 那次 baseline 作业的记录，现在用不到
 ```

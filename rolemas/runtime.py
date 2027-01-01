@@ -34,13 +34,13 @@ def question_ids(n: int, seed: int, update: int, batch: int) -> List[int]:
     return ids
 
 
-def build_tools(search: str, index: str = "", cache: str = "", max_requests: int = 0):
-    """(tools, source) where source selects the wording of the prompts: a fixed corpus or the web."""
+def build_tools(search: str, index: str = "", cache: str = "", max_requests: int = 0, numbered: bool = False):
+    """(tools, source) where source selects the wording of the prompts: a fixed corpus or the web. numbered: for the v2 protocol."""
     if search == "corpus":
         if not index:
             raise ValueError("--index is required with --search corpus")
         return TL.CorpusTools(index), "corpus"
-    web = {"deepseek": TL.DeepSeekTools, "tavily": TL.TavilyTools}
+    web = {"deepseek": TL.NumberedDeepSeekTools if numbered else TL.DeepSeekTools, "tavily": TL.TavilyTools}
     if search in web:
         if not cache:
             raise ValueError("--cache is required with --search {}".format(search))

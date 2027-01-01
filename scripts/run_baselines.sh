@@ -13,6 +13,7 @@
 # Optional: MAX_REQUESTS (0: no limit): it stops when so many web requests have been sent in total, those of earlier runs included.
 #           Default: see scripts/request_limit.py.
 #           EXTRA: more arguments for rolemas.evaluate.
+#           PROTOCOL=v2: the other protocol, see scripts/run_eval.sh. It needs its own $RESULTS.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/env.sh"
@@ -25,9 +26,11 @@ MAX_REQUESTS=${MAX_REQUESTS:-$($PY "$HERE/request_limit.py" "$RESULTS" "$CACHE" 
 export MODES=decompose EXTRA="--max-requests $MAX_REQUESTS ${EXTRA:-}"
 git -C "$ROOT" rev-parse HEAD >> "$RESULTS/commit.txt" 2> /dev/null
 SYSTEMS="qwen3 swarm" bash "$HERE/run_eval.sh" "$*"
+status=$?
 missing=""
 for out in gaia_qwen3 gaia_swarm browsecomp_qwen3 browsecomp_swarm browsecomp_rest_qwen3 browsecomp_rest_swarm; do
   [ -e "$RESULTS/${out}_decompose/result.json" ] || missing="$missing $out"
 done
 [ -z "$missing" ] || { echo "NOT FINISHED:$missing. Fix the cause shown above and start the same command again."; exit 1; }
+[ $status = 0 ] || exit $status
 echo "ALL SIX EVALUATIONS ARE FINISHED"

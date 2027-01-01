@@ -16,6 +16,8 @@
 # Key: DEEPSEEK_API_KEY in the environment (or DEEPSEEK_KEY_FILE, see scripts/env.sh), for the web search and for grading.
 # BrowseComp comes in two parts: "browsecomp", the fixed 300 questions, which are enough for the ablations, the role table and the control
 # mode, and "browsecomp_rest", the other 966. The table at the end puts them together.
+# PROTOCOL=v2 evaluates with --numbered-web-v2 (README, "v2"); the default is v1. All teams of a table need the same protocol and the same
+# search, so results of another one in $RESULTS stop the script; MIXED=1 goes on all the same.
 # Optional: SYSTEMS (default "qwen3 swarm ours"), BENCHES (default "gaia browsecomp browsecomp_rest"),
 #           MODES (default "decompose control"), EXTRA (more arguments, e.g. "--config configs/ablations/single_round.json").
 # Start it again after an interruption: finished evaluations are skipped, unfinished ones go on after their last finished batch.
@@ -24,6 +26,12 @@ set -u
 need MODEL CACHE DEEPSEEK_API_KEY
 SEARCH=${SEARCH:-deepseek}                              # the same service for all teams that are compared
 [ "$SEARCH" != tavily ] || need TAVILY_API_KEY
+PROTOCOL=${PROTOCOL:-v1}
+case $PROTOCOL in
+  v1) v2="" ;;
+  v2) v2=--numbered-web-v2 ;;
+  *) echo "unknown PROTOCOL=$PROTOCOL" >&2; exit 1 ;;
+esac
 SYSTEMS=${SYSTEMS:-"qwen3 swarm ours"}
 BENCHES=${BENCHES:-"gaia browsecomp browsecomp_rest"}
 MODES=${MODES:-"decompose control"}
@@ -32,6 +40,7 @@ DEVICE=${DEVICE:-cuda}
 gpus "${1:-}"
 mkdir -p "$RESULTS" "$CACHE"
 cd "$ROOT" || exit 1
+[ -n "${MIXED:-}" ] || $PY scripts/collect_results.py "$RESULTS" --check "$PROTOCOL" "$SEARCH" || exit 1
 trained() {                                             # a finished run has one directory per role
   need OURS
   need SWARM
@@ -69,7 +78,7 @@ for bench in $BENCHES; do
         [ "$system" = qwen3 ] || { place "$gpus"; turns=$PLACE; }
         CUDA_VISIBLE_DEVICES=$gpus $PY -m rolemas.evaluate $data --planner-model "$planner" --worker-model "$worker" \
           --aggregator-model "$MODEL" --mode "$mode" --search "$SEARCH" --cache "$CACHE" --judge deepseek --out "$out" --device "$DEVICE" \
-          $turns $flags "$@" $EXTRA >> "$log" 2>&1
+          $v2 $turns $flags "$@" $EXTRA >> "$log" 2>&1
       }
       if [ "$programs" -le 1 ]; then
         evaluate "$slots" "$out.out"

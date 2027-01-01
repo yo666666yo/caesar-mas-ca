@@ -146,6 +146,7 @@ def same_settings(parts: Path, settings) -> None:
     new = parts / "settings.{}".format(os.getpid())             # several programs may do this at the same time (--share)
     before = json.loads(f.read_text()) if f.exists() else json.loads(text)
     before["config"] = {k: before["config"].get(k) for k in settings["config"]}
+    before.setdefault("numbered_web_v2", False)                 # begun before there was this option
     if before != json.loads(text):
         sys.exit("{} holds batches that were made with other settings. Delete this directory or choose another --out.".format(parts))
     new.write_text(text)
@@ -188,6 +189,8 @@ def main():
     ap.add_argument("--worker-model", required=True)
     ap.add_argument("--aggregator-model", required=True, help="frozen; the same one for every team that is compared")
     ap.add_argument("--planner-thinking", action="store_true", help="let the Planner think first (thinking checkpoints)")
+    ap.add_argument("--numbered-web-v2", action="store_true", help="the v2 protocol: plans can only be numbered lines or DONE, a team without "
+                                                                   "new findings is asked whether to go on, Workers open hits by number")
     ap.add_argument("--planner-max-new", type=int, default=0, help="token budget of a plan (raise it with thinking)")
     ap.add_argument("--mode", default="decompose", choices=["decompose", "control"])
     ap.add_argument("--search", default="deepseek", choices=["deepseek", "tavily", "corpus"])
@@ -232,7 +235,10 @@ def main():
     rows = load_bench(args)
     if args.limit:
         rows = rows[:args.limit]
-    tools, source = build_tools(args.search, args.index, args.cache, args.max_requests)
+    tools, source = build_tools(args.search, args.index, args.cache, args.max_requests, args.numbered_web_v2)
+    if args.numbered_web_v2 and (args.samples or args.planner_thinking or args.planner_max_new or
+                                not getattr(tools, 'numbered_web', False)):
+        raise SystemExit("--numbered-web-v2 works with --search deepseek only, and not with --samples, --planner-thinking, --planner-max-new")
     judge = None
     if args.judge == "deepseek" and not args.share:
         judge = J.LLMJudge(args.judge_url, args.judge_model, args.judge_key_env)
@@ -240,6 +246,7 @@ def main():
     parts = out / "parts"
     same_settings(parts, dict({k: getattr(args, k) for k in ("planner_model", "worker_model", "aggregator_model", "planner_thinking",
                                                              "planner_max_new", "mode", "search", "batch", "seed")},
+                              numbered_web_v2=args.numbered_web_v2,
                               config={k: getattr(cfg, k) for k in ANSWERING}, questions=[r["qid"] for r in rows]))
 
     loaded = {}
@@ -265,13 +272,17 @@ def main():
         Turns([planner], [worker, aggregator])
 
     def make_team():
-        return T.Team(T.Role(planner, args.planner_max_new), T.Role(worker), T.Role(aggregator))
+        return T.Team(T.Role(planner, args.planner_max_new, structured=args.numbered_web_v2), T.Role(worker), T.Role(aggregator))
 
     asked = {}                                          # web requests, those of earlier and other programs included
     match = J.gaia_match if args.bench == "gaia" else J.rule_match
     result = {"bench": args.bench, "mode": args.mode, "planner_model": args.planner_model,
               "worker_model": args.worker_model, "aggregator_model": args.aggregator_model, "n_questions": len(rows),
-              "prune_threshold": cfg.prune_threshold, "judge": args.judge_model if judge else None, "config": cfg.to_dict()}
+              "prune_threshold": cfg.prune_threshold, "judge": args.judge_model if judge else None,
+              "search": getattr(tools, "name", args.search), "config": cfg.to_dict()}
+    if args.numbered_web_v2:
+        from .plan_format import PROTOCOL
+        result["protocol"] = PROTOCOL
     per_q = {r["qid"]: {"gold": r["answer"], "level": r.get("level", "")} for r in rows}
     for mode, n in (("greedy", 1), ("sampled", args.samples)):
         if n == 0:
@@ -330,8 +341,10 @@ def main():
                 f.write(json.dumps({
                     "qid": r.qid, "gold": r.gold, "answer": p, "answers": [T.extract_answer(a) for a in r.answers], "ended": r.ended,
                     "planner": [m["content"] for m in r.log if m["role"] == "assistant"],
+                    "plan_events": r.plan_events, "malformed": r.malformed,
                     "rounds": [{"plan": rd.lines, "uses": rd.uses, "meta": rd.meta,
                                 "workers": [{"subtask": b.subtask, "status": b.status, "pruned": b.pruned,
+                                             "web_events": b.web_events,
                                              "expected_alone": b.expected if cfg.prune_threshold is not None else None,
                                              "steps": [[s.kind, s.completion] for s in b.steps]} for b in rd.blocks]}
                                for rd in r.rounds],

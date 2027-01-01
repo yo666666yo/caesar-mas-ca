@@ -4,6 +4,7 @@
     open(ids, words)     -> per id the text of that document / page, or None
 
 DeepSeekTools   the live web (GAIA, BrowseComp) through the Search and Fetch services of DeepSeek; same key as the judge
+NumberedDeepSeekTools   the same for the v2 protocol of the evaluation (--numbered-web-v2), with open_logged(ids, words) for open()
 TavilyTools     the same through Tavily (--search tavily); teams that are compared must use the same service
 CorpusTools     the offline search engine of the training (rolemas/corpus.py): a fixed corpus of 15 million web documents
 StaticTools     a dictionary; for tests and dry runs
@@ -21,7 +22,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 AGENT = {"User-Agent": "rolemas/1.0"}   # some services turn the default of urllib away
 
@@ -218,6 +219,62 @@ class DeepSeekTools(WebTools):
     def _open_one(self, url):
         f = self._file("open", [url], ".page")
         return json.loads(f.read_text()) if f.exists() else super()._open_one(url)
+
+
+class NumberedDeepSeekTools(DeepSeekTools):
+    """The services and the cache of DeepSeekTools for the v2 protocol (--numbered-web-v2): a Worker opens a hit by its number, and it is
+    recorded how every page was read. That is the text that came with the hit; a page without it is fetched, and one that cannot be
+    fetched is looked up with the Search service. To read pages in another way, replace `page`."""
+
+    numbered_web = True
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.address: Dict[str, str] = {}   # tidy address -> the one that the service gave, by which the cache knows the page
+
+    @staticmethod
+    def canonical_url(url: str) -> str:
+        """One address for one hit; ValueError if it is none. The number behind "#" says which part of the page the hit is, so it stays."""
+        u = urllib.parse.urlsplit(re.sub(r"\s", "%20", url.strip()))
+        if u.scheme not in ("http", "https") or not u.hostname or u.username is not None or u.password is not None or len(url) > 2000:
+            raise ValueError("not the address of a page")
+        return urllib.parse.urlunsplit((u.scheme, u.netloc.lower(), u.path or "/", u.query, u.fragment if u.fragment.isdigit() else ""))
+
+    def search(self, queries, k):
+        out: List[List[Dict]] = []
+        for hits in super().search(queries, k):
+            out.append([])
+            for h in hits:
+                try:
+                    url = self.canonical_url(h["docid"])
+                except ValueError:
+                    continue
+                self.address.setdefault(url, h["docid"])
+                out[-1].append(dict(h, docid=url))
+        return out
+
+    def page(self, url: str) -> Tuple[str, str, bool]:
+        """(text of a page or "", how it was read, whether it was there already). Every answer has to be kept in the cache directory, so that
+        all teams that are compared read the same page."""
+        url = self.address.get(url, url)
+        f = self._file("open", [url], ".page")
+        if f.exists():
+            return json.loads(f.read_text()), "search_page", True
+        there = self._file("open", [url]).exists()
+        return self._answer("open", [url]), "page", there
+
+    def open_logged(self, ids: Sequence[str], words: int) -> List[Tuple[Optional[str], Dict]]:
+        """Per id its text, or None, and what is recorded about it. outcome: search_page (the text came with a hit), page or unavailable."""
+        out, seen = [], set()
+        for url, (text, outcome, there) in zip(ids, self._each_once(self.page, ids)):
+            outcome, again = outcome if text else "unavailable", url in seen
+            seen.add(url)
+            if not again:
+                self.stats["open_" + outcome] = self.stats.get("open_" + outcome, 0) + 1
+            asked = [] if there or again else [dict(attempt=1, outcome=outcome, http=0, status=0, tool_error=False, rid="", retryable=False)]
+            out.append((" ".join(text.split()[:words]) if text else None,
+                        dict(outcome=outcome, cache=there, merged=again, doc=hashlib.sha256(url.encode()).hexdigest()[:24], attempts=asked)))
+        return out
 
 
 class TavilyTools(WebTools):

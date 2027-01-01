@@ -1,9 +1,11 @@
 """Print the main table from results/<bench>_<system>_<mode>/result.json (accuracy by the LLM judge, in %).
 
     python scripts/collect_results.py results
+    python scripts/collect_results.py results --check v2 deepseek      only look: is everything there made with this protocol and search?
 
 BrowseComp is evaluated in two parts, the fixed 300 questions (browsecomp) and the other 966 (browsecomp_rest). BC is the accuracy on
 all 1,266 and stays empty until both parts are there; BC-300 is that on the 300, for comparisons with the ablations.
+The teams of a table must be evaluated with the same protocol (v1 or v2, see README) and the same web search.
 """
 from __future__ import annotations
 
@@ -35,8 +37,27 @@ def pct(x):
     return "  --  " if x is None else "{:6.2f}".format(100 * x)
 
 
+def made_with(root):
+    """(protocol, search) -> names of the finished evaluations. Older results do not say which search it was: with v1 always that of
+    DeepSeek, with v2 that of Alibaba Cloud (Bailian), which the run of 2026-12-25 used."""
+    out = {}
+    for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        r = load(root, name) if name.startswith(("gaia_", "browsecomp_")) else {}
+        if r:
+            v2 = r.get("protocol") == "numbered-web-v2"
+            out.setdefault(("v2" if v2 else "v1", r.get("search") or ("bailian" if v2 else "deepseek")), []).append(name)
+    return out
+
+
 def main():
     root = sys.argv[1] if len(sys.argv) > 1 else "results"
+    made = made_with(root)
+    if sys.argv[2:3] == ["--check"]:
+        other = {k: names for k, names in made.items() if k != tuple(sys.argv[3:5])}
+        for (protocol, search), names in other.items():
+            print("{} holds results of protocol {} with the search of {}: {}".format(root, protocol, search, ", ".join(names)), file=sys.stderr)
+        sys.exit("They cannot be compared with protocol {} and the search of {}. Use another RESULTS, or MIXED=1 to go on all the same.".format(
+            *sys.argv[3:5]) if other else 0)
     systems = [("qwen3", "Qwen3-4B / Qwen3-4B"), ("swarm", "SearchSwarm-30B / Qwen3-4B"), ("ours", "RoleMAS / RoleMAS")]
     more = [("ours_planner", "RoleMAS / Qwen3-4B"), ("ours_worker", "SearchSwarm-30B / RoleMAS")]      # printed once they exist
     systems += [s for s in more if any(load(root, "{}_{}_decompose".format(b, s[0])) for b in ("gaia", "browsecomp"))]
@@ -62,6 +83,9 @@ def main():
             cells.append("{:.1f}".format(r["greedy_rounds"]["mean"]) if r.get("greedy_rounds") else "--")
         note = "" if all_of_bc[key] or cells[3] == "--" else ", only the 300 questions"
         print("{:26s} | GAIA {} ({}) | BrowseComp {} ({}{})".format(name, *cells, note))
+    print("\n" + "\n".join("Protocol {}, web search {}: {}".format(*k, ", ".join(names) if len(made) > 1 else "all") for k, names in made.items()))
+    if len(made) > 1:
+        print("NOTE: these results come from different protocols or searches and cannot be compared with each other.")
 
 
 if __name__ == "__main__":

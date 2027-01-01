@@ -1,0 +1,113 @@
+{
+  "base_commit": "c63a836b7df3e5364acac50ea5de79d764979f85",
+  "cache": "bailian_enhanced_v2",
+  "config_sha256": "b7ec5ea87a1cece4678ef96a7141ebbaef581c408315d0818f7903fa70724990",
+  "examples": [
+    {
+      "benchmark": "gaia",
+      "path": "samples/gaia_swarm_decompose/gaia_greedy.jsonl",
+      "planner": "../models/SearchSwarm-30B-A3B",
+      "rows": [
+        {
+          "events": {
+            "cache": 0,
+            "merged": 1,
+            "open": 7,
+            "open_excerpt": 6,
+            "open_page": 1,
+            "open_unavailable": 0,
+            "retried": 4,
+            "rounds": 1,
+            "search": 4
+          },
+          "sha256": "0c2b30c85de5d4b6f76165d17ca805872d664ae696c32b88bfb53ae7b9c39d4c",
+          "source_line": 89
+        }
+      ],
+      "source_rows": 127,
+      "source_sha256": "ce377c9ce4ee90f2bbbc2cc1980ccb3d8786a4ad04d52321bc1ab520a5752079",
+      "source_summary_sha256": "b598c585eeb9716865d70dab3c44e4f83e28bf4075b167cd68733ab852b70976",
+      "worker": "../models/Qwen3-4B-Instruct-2507"
+    },
+    {
+      "benchmark": "browsecomp",
+      "path": "samples/browsecomp_swarm_decompose/browsecomp_greedy.jsonl",
+      "planner": "../models/SearchSwarm-30B-A3B",
+      "rows": [
+        {
+          "events": {
+            "cache": 1,
+            "merged": 0,
+            "open": 9,
+            "open_excerpt": 1,
+            "open_page": 6,
+            "open_unavailable": 2,
+            "retried": 0,
+            "rounds": 1,
+            "search": 8
+          },
+          "sha256": "52c4db9dc3a99f08d3db2a67825abe1b1d74cb9c91027efe850b2639a75a5463",
+          "source_line": 12
+        },
+        {
+          "events": {
+            "cache": 21,
+            "merged": 0,
+            "open": 25,
+            "open_excerpt": 5,
+            "open_page": 15,
+            "open_unavailable": 5,
+            "retried": 0,
+            "rounds": 5,
+            "search": 20
+          },
+          "sha256": "4b01297559a38be7ea5453dac92a1715c28d40cb66eea14b715a9867618979b7",
+          "source_line": 51
+        }
+      ],
+      "source_rows": 300,
+      "source_sha256": "9ef1c1dbec4065593350a8ebdebff32b79e918fdaacbd53f5a5996414e7b41fc",
+      "source_summary_sha256": "fe5cb2c21d79cb75d51066a07200a95d8ab3633adbe2192f5df7bf8b0fea8559",
+      "worker": "../models/Qwen3-4B-Instruct-2507"
+    }
+  ],
+  "fetch": "WebFetch/web_fetch",
+  "git_tree": "d1ed1296f3442ff5d81f030cbe59eb7f8f59b23d",
+  "gpu_count": 2,
+  "job": "r5",
+  "judge": "deepseek-v4-pro",
+  "launch_tar_sha256": "c7e140ee82318e3a9103103c3ba138080e5b3252b7dfdd4637e9d99d3f898e87",
+  "original_deployment_sha256": {
+    "bridge.py": "e96e64b5fe6a3018e235fd82080e70bba6311ebabfb4a96e63148dec12934bf2",
+    "broker.py": "469455d354ecae7bcee18883de6882ef75e128864205d06831dc747eb628621a",
+    "enhanced_web.py": "f1c811f7cec8c65f82089db4fd498e9f3bed750ceaa6b8a1f87657904684742a",
+    "evaluate.sh": "96ac6908f05c8132760c424d270614d4c22e2e210689550ebb6fbc3f17283d54",
+    "fetch_status.py": "982eda9ddfb5b4062da31cf49eaefa24128c01eb742ad26958c194d8d8ef100e",
+    "gates.py": "0e8af2db7bdf65575718f956490fdbcb2f90c605b6df0bb746a92a658d60e496",
+    "gateway.py": "b8e0149ac79ab5e369b336d0b365962a81265d76502260e298188e7772100dc6",
+    "job.py": "3b8edfa5997c2b45d01cca3b2fe033807ecf50ff7a26e453113b9bb03a6827b0",
+    "launch.sh": "ccf3d8c583171961ec3a970a705bf4a93481e70d2d1a384bbc6ab7bd1e9cc1a0",
+    "pilot.py": "baa6ab5adbf94823d76d1bdcd8a8d0f4b03a8b7a3c0854c356b6ea3e3421c791",
+    "prepare.sh": "c4a164db431c0ccfacc3e8f44ebf157d5b28344aae8c2e40985b0505082755c7",
+    "resume.py": "a1c54b3dae09daaf64ac975669f6a2a85eeef7ffdf576c2ffb057f4f2abec4b3",
+    "rolemas.patch": "e5c60cba4efb2e13d574cd12789da41da109afec26e76766cab0fd51c4a48aa5",
+    "snapshots.py": "66b8cf253aeab61dc4e8101b08f1f0ce7f7e7a2a0760dbcc6236afd91ec6ad71",
+    "source.tree": "7fe9c1679365aa0d61d8c24a1f992a2f01e3fa6c386f3012f35f04e70780904d",
+    "verify.py": "92f2241b2ab6916a00c828427dbaced3d47df1e7becf14b830b06ff17e22952e"
+  },
+  "original_launch_command_sha256": "53a814b85a7d9d803f3b3244d408d5409efab1340e72f641a3240c3932b41749",
+  "protocol": "numbered-web-v2",
+  "release_sha256": "95a1ec99a04a2e36cb293c9078ed405c52ae1e2125148c0a2b92563c8d1ce259",
+  "sanitized_paths": [
+    "bailian-v2/prepare.sh",
+    "bailian-v2/launch.sh",
+    "bailian-v2/launch.txt"
+  ],
+  "search": "EnhancedSearch/search_pro",
+  "source_changes": [
+    "rolemas/decoding.py",
+    "rolemas/evaluate.py",
+    "rolemas/plan_format.py",
+    "rolemas/team.py"
+  ]
+}
