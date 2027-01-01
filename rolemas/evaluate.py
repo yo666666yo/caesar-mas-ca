@@ -239,6 +239,7 @@ def main():
     if args.numbered_web_v2 and (args.samples or args.planner_thinking or args.planner_max_new or
                                 not getattr(tools, 'numbered_web', False)):
         raise SystemExit("--numbered-web-v2 works with --search deepseek only, and not with --samples, --planner-thinking, --planner-max-new")
+    leak_filter = tools.leaks.version if hasattr(tools, "leaks") else ""       # which pages no team gets to see (leaks.py)
     judge = None
     if args.judge == "deepseek" and not args.share:
         judge = J.LLMJudge(args.judge_url, args.judge_model, args.judge_key_env)
@@ -246,7 +247,7 @@ def main():
     parts = out / "parts"
     same_settings(parts, dict({k: getattr(args, k) for k in ("planner_model", "worker_model", "aggregator_model", "planner_thinking",
                                                              "planner_max_new", "mode", "search", "batch", "seed")},
-                              numbered_web_v2=args.numbered_web_v2,
+                              numbered_web_v2=args.numbered_web_v2, leak_filter=leak_filter,
                               config={k: getattr(cfg, k) for k in ANSWERING}, questions=[r["qid"] for r in rows]))
 
     loaded = {}
@@ -279,7 +280,7 @@ def main():
     result = {"bench": args.bench, "mode": args.mode, "planner_model": args.planner_model,
               "worker_model": args.worker_model, "aggregator_model": args.aggregator_model, "n_questions": len(rows),
               "prune_threshold": cfg.prune_threshold, "judge": args.judge_model if judge else None,
-              "search": getattr(tools, "name", args.search), "config": cfg.to_dict()}
+              "search": getattr(tools, "name", args.search), "leak_filter": leak_filter, "config": cfg.to_dict()}
     if args.numbered_web_v2:
         from .plan_format import PROTOCOL
         result["protocol"] = PROTOCOL

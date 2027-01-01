@@ -1,0 +1,123 @@
+# Pages that a team must not see in an evaluation on BrowseComp or GAIA: copies of the questions, and logs of systems that answered them
+# (rolemas/leaks.py). Pages that are not listed are still dropped when their text has a good part of a question.
+#
+# The repositories and papers are those in which a question was found among the 53,847 pages that the evaluation of 2026-12-31 to
+# 2027-01-01 had received from the search of DeepSeek. Every change makes the cached answers of earlier runs invalid, and results made with
+# different lists cannot be compared: change it only before all teams are run again.
+#
+#   site   a host and everything below it          repo   owner/name on GitHub
+#   paper  its number on arXiv, on any site        text   a regular expression for any part of the address
+
+# Hugging Face as a whole, with its mirrors, and a reader that returns any page under its own address
+site huggingface.co
+site hf.co
+site hf.space
+site hf-mirror.com
+text huggingface
+text modelscope\.(cn|ai)/(api/v1/)?datasets
+site r.jina.ai
+
+# the benchmarks by name
+text browse[-_. +]?comp
+text gaia[-_]?benchmark
+site openaipublic.blob.core.windows.net/simple-evals
+paper 2504.12516
+paper 2508.06600
+paper 2311.12983
+
+# GitHub
+repo A2S-AI/A2S_GLM-4.5
+repo Alibaba-NLP/DeepResearch
+repo ATH-MaaS/Marco-DeepResearch
+repo Bhxn/nju-nlp-deep-research
+repo changwang9/mc-dsa
+repo chenxu2-gif/TacoMAS-MultiAgent
+repo dayoon-ko/HybridDeepSearcher
+repo dayoon-ko/illusory_completion
+repo dxweie/LearningAgenticRL
+repo facebookresearch/sira
+repo GAIR-NLP/AgencyBench
+repo Hannibal046/GPT-OSS-BrowseCompPlus-Eval
+repo HappyDog718/deep-research
+repo harbor-framework/harbor-datasets
+repo hkust-nlp/deepsearch-tts
+repo hkust-nlp/WebExplorer
+repo horizon-llm/CoMem
+repo leqsnan/RARG
+repo lixiaochuan2020/agentic-context-management
+repo ls3-lab/QueryGym
+repo lxucs/pyharnx
+repo MCP-Universe/mcp-universe.github.io
+repo MoonshotAI/Kimi-K2
+repo noiled-nad/deepsearch_agent
+repo nvassilyev/RCL-review
+repo NVIDIA-NeMo/Gym
+repo openai/openai-agents-python
+repo openai/simple-evals
+repo OPPO-PersonalAI/Agent_Foundation_Models
+repo OPPO-PersonalAI/SMTL
+repo OSU-NLP-Group/QUEST
+repo SalesforceAIResearch/EGI-Bench
+repo SalesforceAIResearch/MCP-Universe
+repo SHU-XUN/TraceSIR
+repo sjtu-sai-agents/Browse-Master
+repo texttron/BrowseComp-Plus
+repo texttron/RISE
+repo Tongyi-Agent/Tongyi-Agent.github.io
+repo tritathadore/GLM-4.7
+repo will-rice/autoresearch-papers
+repo XdieselX/QUEST-deepresearch-skeleton
+repo XuZhao0/fineverify
+repo Yuhao-Zhan/DeepHalluBench
+repo zai-org/GLM-4.5
+repo Zhu-Zh-Yc/2026-NLP
+repo zorazrw/ai4work-resources
+site mcp-universe.github.io
+site tongyi-agent.github.io
+text gist\.github(usercontent)?\.com/ziems/780bb49a7aebdb3f081d64d6ad29bc19
+text yuzhimanhua\.github\.io/papers
+text vllm-project/vllm/pull/43283
+
+# papers and posts that print questions, often with a solution
+text kimi-k2-thinking
+text aclanthology\.org/2026\.(acl-long\.966|emnlp-main\.2600|findings-acl\.21)(?!\d)
+text 4127b22b1b8e42873c1c20eedae0e220|f15747119e0e3d00a34a7c17776d2999|9760f18785acf535321e50405fd36578
+text openreview\.net/.*(ietfqfyxxf|d9vd3eavkn|kxuih3kcai)
+text 043628b59321a3cd4ccd20ea8ec24d57f9c46e36|5def4df9e81be6f5deb565515a3edf8837cacfc8|9c617f01ae258bca206c1f4bb6edd7953626737f
+text c6dcd5f3b250378e5b8283ef1ee5b16ead6615d1|fc892404188c4bab30bd53bba009d74c9179d477|f79cca8bac8acbf43b788552fbb210c289734e8f
+text 2f49d629-c73d-4816-8dda-91c77e8ee2c9
+text websailor
+paper 2507.02592
+paper 2508.00271
+paper 2508.19113
+paper 2509.13305
+paper 2509.13313
+paper 2509.21240
+paper 2510.08276
+paper 2510.24699
+paper 2512.24601
+paper 2601.22984
+paper 2602.07773
+paper 2602.16313
+paper 2602.22953
+paper 2603.05218
+paper 2603.20278
+paper 2605.05191
+paper 2605.05242
+paper 2605.22138
+paper 2606.00408
+paper 2606.02060
+paper 2606.13598
+paper 2606.23525
+paper 2606.29718
+paper 2607.20734
+paper 2608.05212
+paper 2609.19656
+paper 2609.29444
+paper 2609.35816
+paper 2610.15208
+paper 2610.18272
+paper 2610.29250
+paper 2611.07859
+paper 2611.25673
+paper 2612.44278

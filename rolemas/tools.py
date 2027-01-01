@@ -8,6 +8,8 @@ NumberedDeepSeekTools   the same for the v2 protocol of the evaluation (--number
 TavilyTools     the same through Tavily (--search tavily); teams that are compared must use the same service
 CorpusTools     the offline search engine of the training (rolemas/corpus.py): a fixed corpus of 15 million web documents
 StaticTools     a dictionary; for tests and dry runs
+
+Everything from the web passes the filter of leaks.py first: pages with the questions of the benchmarks are never shown to a team.
 """
 from __future__ import annotations
 
@@ -22,7 +24,9 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+from .leaks import the_filter
 
 AGENT = {"User-Agent": "rolemas/1.0"}   # some services turn the default of urllib away
 
@@ -65,7 +69,10 @@ class WebTools:
     """A web search service. The key is read from the environment and never written to disk, logs or argv. Every answer is cached on
     disk by its request, so a rerun of an evaluation sends no new requests, and every team that shares the cache directory sees the
     same pages. When the service refuses the key or the account is empty, the program stops: searches without results would look
-    like mistakes of the team."""
+    like mistakes of the team.
+
+    A page that gives a question of the benchmarks away is dropped before the hits are chosen and before anything is cached. The version
+    of the filter is a part of every key, so an answer that was cached with another filter, or with none, is never used."""
 
     name = key_env = ""
     refuses: Dict[int, str] = {}        # status codes after which no other request can succeed
@@ -78,16 +85,41 @@ class WebTools:
         self.cache = Path(cache_dir)
         self.cache.mkdir(parents=True, exist_ok=True)
         self.timeout, self.retries, self.workers = timeout, retries, workers
-        self.stats = {"search_requests": 0, "open_requests": 0, "cache_hits": 0, "failures": 0}
+        self.leaks = the_filter()
+        self.stats = {"search_requests": 0, "open_requests": 0, "cache_hits": 0, "failures": 0, "searches_with_dropped_hits": 0,
+                      "dropped_hits_address": 0, "dropped_hits_question": 0, "dropped_hits_page": 0, "dropped_pages": 0}
         self.max_requests, self.answers, self.failed_in_a_row, self.stopped = max_requests, self._count(), 0, ""
         self.searched = self.found = 0
 
-    def _ask(self, kind: str, arg: List):
-        """One request: the hits of a search [query, k], or the text of the page [url]."""
+    def _ask(self, kind: str, arg: List) -> Dict:
+        """One request. For a search [query, k]: {"hits": the best k, "dropped": [[address, why], ...]}; for the page [url]: {"text": ...,
+        "dropped": why or ""}."""
         raise NotImplementedError
 
+    def _choose(self, results: Sequence[Dict], k: int, texts: Callable[[Dict], Tuple[str, str]], keep: Callable = None) -> Dict:
+        """The first k results that are neither leaks nor copies of each other. texts: of a result, what a Worker is shown and all the text
+        that came with it. If one part of a page gives a question away, its other parts are dropped too: they may hold the answer. keep:
+        called with the address and the whole text of every hit that is chosen."""
+        read = [texts(r) for r in results]
+        why = [self.leaks.reason(r["url"], r.get("title"), shown, page) for r, (shown, page) in zip(results, read)]
+        told = {r["url"].split("#")[0] for r, w in zip(results, why) if w == "question"}
+        why = [w or ("page" if r["url"].split("#")[0] in told else "") for r, w in zip(results, why)]
+        hits: List[Dict] = []
+        for r, w, (shown, page) in zip(results, why, read):
+            if w or len(hits) == k or any(shown == h["text"] for h in hits):
+                continue
+            hits.append({"docid": r["url"], "title": r.get("title") or "", "text": shown})
+            if keep and page:
+                keep(r["url"], page)
+        return {"hits": hits, "dropped": [[r["url"], w] for r, w in zip(results, why) if w]}
+
+    def _page(self, url: str, text: Optional[str]) -> Dict:
+        why = self.leaks.reason(url, text)
+        return {"text": "" if why else plain_text(text), "dropped": why}
+
     def _file(self, kind: str, arg: List, suffix: str = ".json") -> Path:
-        return self.cache / (hashlib.sha256(json.dumps([self.name, kind, arg]).encode()).hexdigest() + suffix)
+        key = [self.name + "+" + self.leaks.version, kind, arg]
+        return self.cache / (hashlib.sha256(json.dumps(key).encode()).hexdigest() + suffix)
 
     @staticmethod
     def _write(f: Path, value) -> None:
@@ -111,8 +143,8 @@ class WebTools:
         if self.max_requests and self.answers >= self.max_requests:
             self._stop("the limit of {} web requests is reached (--max-requests)".format(self.max_requests))
 
-    def _answer(self, kind: str, arg: List):
-        nothing = [] if kind == "search" else ""
+    def _answer(self, kind: str, arg: List) -> Dict:
+        nothing = {"hits": [], "dropped": []} if kind == "search" else {"text": "", "dropped": ""}
         f = self._file(kind, arg)
         if f.exists():
             self.stats["cache_hits"] += 1
@@ -140,7 +172,7 @@ class WebTools:
             self.answers += 1
             self.failed_in_a_row = 0
             if kind == "search":
-                self.searched, self.found = self.searched + 1, self.found + bool(value)
+                self.searched, self.found = self.searched + 1, self.found + bool(value["hits"] or value["dropped"])
                 if self.searched >= 50 and not self.found:
                     self._stop("{}: {} searches in a row found nothing at all".format(self.name, self.searched))
             return value
@@ -150,8 +182,10 @@ class WebTools:
             self._stop("{}: {} requests in a row failed, the last one with {}".format(self.name, self.failed_in_a_row, error))
         return nothing
 
-    def _open_one(self, url: str) -> Optional[str]:
-        return (self._answer("open", [url]) or None) if re.match(r"^https?://", url or "") else None
+    def _read(self, url: str) -> Dict:
+        if not re.match(r"^https?://", url or ""):
+            return {"text": "", "dropped": ""}
+        return {"text": "", "dropped": "address"} if self.leaks.address(url) else self._answer("open", [url])
 
     def _each_once(self, get, args: Sequence[str]) -> List:
         """get() of every argument, many at a time; an argument that occurs twice is asked for once."""
@@ -161,10 +195,17 @@ class WebTools:
         return [found[a] for a in args]
 
     def search(self, queries: Sequence[str], k: int) -> List[List[Dict]]:
-        return self._each_once(lambda q: self._answer("search", [q, k]) if q.strip() else [], queries)
+        answers = self._each_once(lambda q: self._answer("search", [q, k]) if q.strip() else {"hits": [], "dropped": []}, queries)
+        for dropped in (a["dropped"] for a in answers if a["dropped"]):
+            self.stats["searches_with_dropped_hits"] += 1
+            for _, why in dropped:
+                self.stats["dropped_hits_" + why] += 1
+        return [a["hits"] for a in answers]
 
     def open(self, ids: Sequence[str], words: int) -> List[Optional[str]]:
-        return [" ".join(p.split()[:words]) if p else None for p in self._each_once(self._open_one, ids)]
+        pages = self._each_once(self._read, ids)
+        self.stats["dropped_pages"] += sum(bool(p["dropped"]) for p in pages)
+        return [" ".join(p["text"].split()[:words]) if p["text"] else None for p in pages]
 
 
 class DeepSeekTools(WebTools):
@@ -177,6 +218,9 @@ class DeepSeekTools(WebTools):
     refuses = {401: "it does not accept the key", 402: "the account has no balance left"}
     URL = "https://api.deepseek.com/v1/tools/"
     KEEP = 1000                         # words of a hit that are kept for opening it
+    # Results to ask for, so that enough are left after the filter. A search costs the same with any number up to 50 (documentation of
+    # 2027-01-01); the second, larger one is only sent, and paid, when the first did not leave enough.
+    COUNTS = (20, 50)
 
     def _hits(self, query: str, count: int) -> List[Dict]:
         body = {"query": query[:10000], "count": count, "need_content": True}
@@ -185,30 +229,33 @@ class DeepSeekTools(WebTools):
     def _ask(self, kind, arg):
         if kind == "open":
             try:
-                return plain_text(_post(self.URL + "fetch", {"url": arg[0]}, self.key, self.timeout)["content"])
+                return self._page(arg[0], _post(self.URL + "fetch", {"url": arg[0]}, self.key, self.timeout)["content"])
             except urllib.error.HTTPError as exc:
                 if exc.code not in (403, 404):
                     raise
                 return self._look_up(arg[0])
         query, k = arg
-        hits, shown = [], set()
-        for r in self._hits(query, k + 3):                      # a few more, because some are copies of the same page
-            page = plain_text(r.get("content"))
-            text = shorten(plain_text(r.get("summary")) or page)
-            if text in shown or len(hits) == k:
-                continue
-            shown.add(text)
-            if page:
-                self._keep(r["url"], page)
-            hits.append({"docid": r["url"], "title": r.get("title") or "", "text": text})
-        return hits
+        for count in self.COUNTS:
+            if count != self.COUNTS[0]:
+                self.stats["search_requests"] += 1              # the first one is counted by _answer
+            results = self._hits(query, count)
+            chosen = self._choose(results, k, self._texts, self._keep)
+            if len(chosen["hits"]) == k or len(results) < count:
+                break
+        return chosen
 
-    def _look_up(self, url: str) -> str:
+    @staticmethod
+    def _texts(r: Dict) -> Tuple[str, str]:
+        page = plain_text(r.get("content"))
+        return shorten(plain_text(r.get("summary")) or page), page
+
+    def _look_up(self, url: str) -> Dict:
         """The Fetch service cannot read some sites, Wikipedia among them, but the Search service knows their pages."""
         parts = urllib.parse.urlsplit(urllib.parse.unquote(url))
         words = re.sub(r"[\W_]+", " ", parts.path.rstrip("/").rsplit("/", 1)[-1]).strip()
         found = self._hits("site:{} {}".format(parts.netloc.replace(".m.", "."), words), 10) if words else []
-        return next((plain_text(r.get("content")) for r in found if same_page(r["url"]) == same_page(url)), "")
+        same = [self._page(r["url"], r.get("content")) for r in found if same_page(r["url"]) == same_page(url)]
+        return next((p for p in same if p["dropped"]), same[0] if same else {"text": "", "dropped": ""})
 
     def _keep(self, url: str, page: str) -> None:
         for u in {url, url.split("#")[0]}:                      # a Worker may leave out the number of the part
@@ -216,9 +263,9 @@ class DeepSeekTools(WebTools):
             if not f.exists():
                 self._write(f, " ".join(page.split()[:self.KEEP]))
 
-    def _open_one(self, url):
+    def _read(self, url):
         f = self._file("open", [url], ".page")
-        return json.loads(f.read_text()) if f.exists() else super()._open_one(url)
+        return {"text": json.loads(f.read_text()), "dropped": ""} if f.exists() else super()._read(url)
 
 
 class NumberedDeepSeekTools(DeepSeekTools):
@@ -253,27 +300,28 @@ class NumberedDeepSeekTools(DeepSeekTools):
                 out[-1].append(dict(h, docid=url))
         return out
 
-    def page(self, url: str) -> Tuple[str, str, bool]:
-        """(text of a page or "", how it was read, whether it was there already). Every answer has to be kept in the cache directory, so that
-        all teams that are compared read the same page."""
+    def page(self, url: str) -> Tuple[Dict, str, bool]:
+        """({"text": of a page or "", "dropped": why it must not be shown or ""}, how it was read, whether it was there already). Every
+        answer has to pass the filter (_page) and to be kept in the cache directory, so that all teams that are compared read the same."""
         url = self.address.get(url, url)
-        f = self._file("open", [url], ".page")
-        if f.exists():
-            return json.loads(f.read_text()), "search_page", True
-        there = self._file("open", [url]).exists()
-        return self._answer("open", [url]), "page", there
+        how = "search_page" if self._file("open", [url], ".page").exists() else "page"
+        there = how == "search_page" or self._file("open", [url]).exists()
+        return self._read(url), how, there
 
     def open_logged(self, ids: Sequence[str], words: int) -> List[Tuple[Optional[str], Dict]]:
         """Per id its text, or None, and what is recorded about it. outcome: search_page (the text came with a hit), page or unavailable."""
         out, seen = [], set()
-        for url, (text, outcome, there) in zip(ids, self._each_once(self.page, ids)):
+        for url, (page, outcome, there) in zip(ids, self._each_once(self.page, ids)):
+            text, why = page["text"], page["dropped"]
             outcome, again = outcome if text else "unavailable", url in seen
             seen.add(url)
+            self.stats["dropped_pages"] += bool(why)
             if not again:
                 self.stats["open_" + outcome] = self.stats.get("open_" + outcome, 0) + 1
             asked = [] if there or again else [dict(attempt=1, outcome=outcome, http=0, status=0, tool_error=False, rid="", retryable=False)]
             out.append((" ".join(text.split()[:words]) if text else None,
-                        dict(outcome=outcome, cache=there, merged=again, doc=hashlib.sha256(url.encode()).hexdigest()[:24], attempts=asked)))
+                        dict(outcome=outcome, cache=there, merged=again, doc=hashlib.sha256(url.encode()).hexdigest()[:24], attempts=asked,
+                             **({"dropped": why} if why else {}))))
         return out
 
 
@@ -287,10 +335,10 @@ class TavilyTools(WebTools):
     def _ask(self, kind, arg):
         if kind == "open":
             results = _post("https://api.tavily.com/extract", {"urls": arg, "format": "text"}, self.key, self.timeout)["results"]
-            return results[0].get("raw_content") or "" if results else ""
-        body = {"query": arg[0][:1500], "max_results": arg[1], "search_depth": "basic"}
-        return [{"docid": r["url"], "title": r.get("title") or "", "text": r.get("content") or ""}
-                for r in _post("https://api.tavily.com/search", body, self.key, self.timeout)["results"][:arg[1]]]
+            return self._page(arg[0], results[0].get("raw_content") if results else "")
+        body = {"query": arg[0][:1500], "max_results": 20, "search_depth": "basic"}        # the most that it returns; some are dropped
+        found = _post("https://api.tavily.com/search", body, self.key, self.timeout)["results"]
+        return self._choose(found, arg[1], lambda r: (r.get("content") or "", ""))
 
 
 class CorpusTools:

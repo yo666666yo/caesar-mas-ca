@@ -276,15 +276,15 @@ class ResultsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             for name, r in (("gaia_qwen3_decompose", {}), ("gaia_swarm_decompose", {"search": "deepseek"}),
                             ("browsecomp_qwen3_decompose", {"protocol": "numbered-web-v2"}),
-                            ("browsecomp_rest_qwen3_decompose", {"protocol": "numbered-web-v2", "search": "deepseek"})):
+                            ("browsecomp_rest_qwen3_decompose", {"protocol": "numbered-web-v2", "search": "deepseek", "leak_filter": "abc"})):
                 (Path(d) / name).mkdir()
                 (Path(d) / name / "result.json").write_text(json.dumps(dict(r, n_questions=1)))
-            self.assertEqual(table.made_with(d), {("v1", "deepseek"): ["gaia_qwen3_decompose", "gaia_swarm_decompose"],
-                                                  ("v2", "bailian"): ["browsecomp_qwen3_decompose"],
-                                                  ("v2", "deepseek"): ["browsecomp_rest_qwen3_decompose"]})
+            self.assertEqual(table.made_with(d), {("v1", "deepseek", "none"): ["gaia_qwen3_decompose", "gaia_swarm_decompose"],
+                                                  ("v2", "bailian", "none"): ["browsecomp_qwen3_decompose"],
+                                                  ("v2", "deepseek", "abc"): ["browsecomp_rest_qwen3_decompose"]})
             with mock.patch("sys.argv", ["x", d, "--check", "v2", "deepseek"]), contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertRaises(SystemExit, table.main)
-            self.assertIn("protocol v2 with the search of bailian: browsecomp_qwen3_decompose", err.getvalue())
+            self.assertIn("protocol v2, search bailian, leak filter none: browsecomp_qwen3_decompose", err.getvalue())
 
 
 if __name__ == "__main__":

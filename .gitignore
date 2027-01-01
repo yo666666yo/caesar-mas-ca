@@ -20,6 +20,8 @@ websearch_cache/
 *.bin
 data/*
 !data/README.md
+!data/leak_questions.json
+!data/leak_sources.txt
 !data/browsecomp_eval*_seed*.json
 !data/openresearcher_split_seed*.json
 
