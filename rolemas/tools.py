@@ -87,7 +87,8 @@ class WebTools:
         self.timeout, self.retries, self.workers = timeout, retries, workers
         self.leaks = the_filter()
         self.stats = {"search_requests": 0, "open_requests": 0, "cache_hits": 0, "failures": 0, "searches_with_dropped_hits": 0,
-                      "dropped_hits_address": 0, "dropped_hits_question": 0, "dropped_hits_page": 0, "dropped_hits_name": 0, "dropped_pages": 0}
+                      "dropped_hits_address": 0, "dropped_hits_question": 0, "dropped_hits_page": 0, "dropped_hits_name": 0, "dropped_hits_log": 0,
+                      "dropped_pages": 0}
         self.max_requests, self.answers, self.failed_in_a_row, self.stopped = max_requests, self._count(), 0, ""
         self.searched = self.found = 0
 

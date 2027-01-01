@@ -60,14 +60,35 @@ class RuleTest(unittest.TestCase):
             self.assertEqual(FILTER.reason("https://a.org/x", text), "", text)
         self.assertEqual(FILTER.reason("https://a.org/x", "BrowseComp: " + QUESTION), "question")       # then the other parts of the page are dropped too
 
+    def test_pages_about_gaia_the_benchmark(self):
+        for text in ("gaia_validation_results.jsonl", "on GAIA, our multi-agent system", "the GAIA Benchmark", "GAIA level 2", "GAIA traces show that assistant thoughts are wrong",
+                     "a question from GAIA. GPT-4 fails", "GAIA \u4e2d\u7684\u6848\u4f8b \u5927\u6a21\u578b", "Gaia benchmark for AI agents", "gaia-find-flavor ... GAIA 2023 validation"):
+            self.assertEqual(L.about(text), "name", text)
+        for text in ("Gaia DR3 validation: the astrometric solution", "the GAIA benchmark stars", "Gaia-level astrometry of 2 billion stars", "a GRB with prompt emission; stars from the GAIA dataset",
+                     "Lovelock on Gaia and the future of humanity, after years of deep research", "the GAIA network against incinerators and toxic agents", "Gaia, level 3 boss",
+                     "Gaia Rossi, JD, LLM", "Assistant Professor; she works with the GAIA dataset", "ga\u00efa"):
+            self.assertEqual(L.about(text), "", text)
+
+    def test_logs_of_agents(self):
+        for text in ('{"level": 1, "model_answer": "21", "ground_truth": "21"}', "<think>First I search", "</tool_response>", "Results for tool call crawl_page with arguments", 'final_answer("x")',
+                     "Example 1\nPrompt: Which film ...\nGround Truth: X", "a/b \u00b7 Datasets at Hugging Face\nrows", "</\u5de5\u5177_\u54cd\u5e94>",
+                     "The LLM attributes the failure to step 2 of the trajectory. Reference answer. 9. HotpotQA", "In ReAct the LLM asks an orchestrator; the final answer is X",
+                     "The agent translated the sentence; the LLM judge and the multi-agent trajectory agree"):
+            self.assertEqual(L.about(text), "log", text)
+        for text in ("Publications: Towards LLM Agents for Earth Observation; Trajectory Prediction; Multi-Agent RL", "We analyze neural language models on paraphrased theses",
+                     "make_scorer(score_func): ground_truth and predictions", '{"text": "Paris", "is_correct": true}', "The agent searched the flat. Final answer of the court: no",
+                     "We thank the authors; data from c/d \u00b7 Datasets at Hugging Face".rjust(300), "ground truth: soil samples", "I think the final answer is 42", "LLM in tax law"):
+            self.assertEqual(L.about(text), "", text)
+
     def test_the_files_of_the_repository(self):
         f = L.the_filter()
         self.assertEqual(len(f.size), 1266 + 165)
         self.assertTrue(all(0 < need <= size for need, size in zip(f.need, f.size)))
         self.assertRegex(f.version, "^[0-9a-f]{8}$")
-        for url in ("https://huggingface.co/datasets/x/y", "https://github.com/hkust-nlp/deepsearch-tts", "https://ar5iv.labs.arxiv.org/html/2610.18272#5"):
+        for url in ("https://huggingface.co/datasets/x/y", "https://github.com/hkust-nlp/deepsearch-tts", "https://ar5iv.labs.arxiv.org/html/2610.18272#5",
+                    "https://github.com/GML-FMGroup/adk-gaia/blob/main/x.jsonl#3", "https://raw.githubusercontent.com/some/repo/main/multi_agent/log.md", "https://hjfy.top/arxiv/1"):
             self.assertTrue(f.address(url), url)
-        for url in ("https://github.com/python/cpython", "https://en.wikipedia.org/wiki/Gaia", "https://gea.esac.esa.int/archive/", "https://arxiv.org/abs/2207.01510"):
+        for url in ("https://github.com/python/cpython", "https://github.com/a/b/blob/main/user-agent.py", "https://github.com/numpy/numpy/issues/1", "https://agent.com/github", "https://en.wikipedia.org/wiki/Gaia", "https://gea.esac.esa.int/archive/", "https://arxiv.org/abs/2207.01510"):
             self.assertFalse(f.address(url), url)
         self.assertEqual(list(L.decode(L.encode({5, 2 ** 32 - 1, 0}))), [0, 5, 2 ** 32 - 1])
 
@@ -106,7 +127,7 @@ class SearchTest(unittest.TestCase):
                 self.assertEqual([h["docid"] for h in web.search(["q"], 3)[0]], ["https://c.org/1", "https://c.org/2", "https://c.org/3"])
             self.assertEqual({k: n for k, n in web.stats.items() if "dropped" in k},
                              {"searches_with_dropped_hits": 2, "dropped_hits_address": 2, "dropped_hits_question": 4, "dropped_hits_page": 2,
-                              "dropped_hits_name": 0, "dropped_pages": 0})
+                              "dropped_hits_name": 0, "dropped_hits_log": 0, "dropped_pages": 0})
             self.assertEqual(web.stats["search_requests"], 1)
             self.assertFalse(any("Name the small town" in f.read_text() for f in web.cache.iterdir()))
 
@@ -127,7 +148,7 @@ class SearchTest(unittest.TestCase):
         ids = ["https://huggingface.co/x", "https://c.org/log", "https://c.org/good"]
         for _ in range(2):
             self.assertEqual(v1.open(ids, 9), [None, None, "nothing special here"])
-        self.assertEqual((self.asked, v1.stats["dropped_pages"]), (["https://c.org/log", "https://c.org/good"], 4))
+        self.assertEqual((sorted(self.asked), v1.stats["dropped_pages"]), (["https://c.org/good", "https://c.org/log"], 4))
         self.assertEqual([(text, e["outcome"], e.get("dropped")) for text, e in v2.open_logged(ids[1:], 9)],
                          [(None, "unavailable", "question"), ("nothing special here", "page", None)])
 

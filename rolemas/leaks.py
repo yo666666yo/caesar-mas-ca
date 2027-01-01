@@ -6,8 +6,12 @@ the evaluation (tools.py) drops a page, before the hits that a Worker sees are c
 
     address    it is in data/leak_sources.txt: Hugging Face as a whole, single repositories, papers that print questions, ...
     question   its text has a good part of one question: at least SHARE of the pieces of 8 words in a row that the question consists of,
-    name       it mentions BrowseComp. No question is about it, and such pages print questions also in translation or in other words, which
-               the pieces do not find.
+    name       it is about one of the benchmarks: it mentions BrowseComp, or GAIA together with words about language models (Gaia is also a
+               satellite, a goddess and a society). No question is about them, and such pages print questions also in translation or in
+               other words, which the pieces do not find.
+    log        it shows language models at work on questions: a log of an agent, a data file with model answers, a paper that goes through
+               an example. Such a page often has the answer and hardly any words of the question. That language models or agents are
+               mentioned is not enough: curricula vitae and lists of papers do that, and they can be evidence.
 
 The questions themselves are not in the repository, only a number for each piece (data/leak_questions.json, from all 1,266 questions of
 BrowseComp and all 165 of the validation set of GAIA). Pieces that lie in a long quotation do not count: the page that is quoted has them
@@ -42,6 +46,26 @@ DATA = Path(__file__).resolve().parent.parent / "data"
 PIECE = 8               # words in a row
 SHARE, LEAST = 0.3, 3   # of the pieces of a question; of short questions at least so many, or all
 NAME = re.compile(r"b ?rowse(?:c ?omp|[\s_*\-\u2010-\u2015]{1,3}c ?omp(?![a-z]))", re.I)      # also as "B ROWSE C OMP", as PDF files have it
+GAIA = re.compile(r"\bgaia[-_](?:2023|benchmark|validation|val|test|level[-_]?[123]|leaderboard|dataset|eval|task|question|trace)"
+                  r"|(?-i:\bGAIA)[ -]?(?:benchmark|2023|level[ -]?[123])\b(?! (?:stars?|samples?|giants?|dwarfs?|clusters?|catalog))", re.I)
+# these need a second one on the same page
+GAIA_WORD = re.compile(r"(?<![A-Za-z])GAIA(?![A-Za-z])|\b[Gg]aia (?:benchmark|validation|leaderboard|test set|questions?|tasks?)\b")
+GAIA_RUNS = re.compile(r"(?<![A-Za-z])GAIA (?:traces?|tasks?|questions?|scores?|leaderboard|test set|validation|runs?|examples?|dataset)\b")
+RUNS = re.compile(r"\bagents?\b|\bharness\b|\bassistant (?:thoughts?|messages?|turns?|responses?)\b", re.I)
+ABOUT_MODELS = re.compile(r"\bLLMs?\b|\bgpt[- ]?\d|\blanguage (?:models?|agents?)\b|\bagentic\b|\bAI agents?\b|\bmulti-?agents?\b|\b(?:web|search) agents?\b|(?-i:\bDeep[ -]?Research\b)"
+                          r"|\bgeneral ai assistants?\b|\btool[- ]calls?\b|webwalker|hotpotqa|\u667a\u80fd\u4f53|\u5927\u6a21\u578b|\u8bed\u8a00\u6a21\u578b", re.I)
+LOG = re.compile(r"</?think>|</?tool_(?:call|response)>|</?(?:\u601d\u8003|\u5de5\u5177[_ ]?(?:\u8c03\u7528|\u54cd\u5e94))>|final_answer\(|\b(?:search|web|browser|research|code)_agent\("
+                 r"|[\"'\u201c\u201d](?:(?:model|gold|predicted|pred|final|reference)_answer|ground_truth)[\"'\u201c\u201d]\s*:|\bresults? (?:for|of|from) tool[- ]calls?\b"
+                 r"|\bground[- ]truth\s*[:\uff1a](?=[\s\S]*\b(?:prompt|question|query)\s*\d*\s*[:\uff1a])|\b(?:prompt|question|query)\s*\d*\s*[:\uff1a](?=[\s\S]*\bground[- ]truth\s*[:\uff1a])"
+                 r"|\A[^\n]{0,200}datasets at hugging ?face", re.I)      # the last one: the title of a page of Hugging Face under another address
+ANSWER = re.compile(r"\b(?:final|reference|gold(?:en)?|predicted|ground[- ]truth) answers?\b|\bthe agents? (?:\w+ly |then |first |also )?(?:identif|conclud|translat|search|navigat|click|quer|retriev|answer|visit|extract)\w+"
+                    r"|\u6700\u7ec8\u7b54\u6848|\u771f\u5b9e\u503c|\u6807\u51c6\u7b54\u6848|\u53c2\u8003\u7b54\u6848", re.I)
+MODELS = re.compile(r"\bLLMs?\b|\bgpt[- ]?\d|\blanguage models?\b|\bagentic\b|\bAI agents?\b|\u667a\u80fd\u4f53|\u5927\u6a21\u578b", re.I)
+AT_WORK = [re.compile(p, re.I) for p in (
+    r"\btrajector(?:y|ies)\b|\bexecution traces?\b|\u8f68\u8ff9", r"\borchestrators?\b|\bsub-?agents?\b|\bmulti-?agents?\b|_expert\b|\u591a\u667a\u80fd\u4f53",
+    r"\btool[- ](?:calls?|use)\b|\bfunction calls?\b|\u5de5\u5177\u8c03\u7528", r"(?-i:\bReAct\b)|\bchain[- ]of[- ]thought\b",
+    r"hotpotqa|webwalker|agentbench|webarena|simpleqa|musique|2wiki|bamboogle|assistantbench|humanity.s last exam|who&when",
+    r"\b(?:llm|language|web|search|ai)[- ](?:based )?agents?\b|\bagentic\b|\bdeep[- ]research\b")]
 QUOTED = re.compile(r'"([^"]{40,})"|\u201c([^\u201d]{40,})\u201d|\u2018([^\u2019]{40,})\u2019')
 
 
@@ -61,6 +85,18 @@ def pieces(text: Optional[str]) -> Set[int]:
     begins = [0] + [m.end() for m in re.finditer(b" ", line)]
     ends = [b - 1 for b in begins[1:]] + [len(line)]
     return {zlib.crc32(line[b:e]) for b, e in zip(begins, ends[PIECE - 1:])}
+
+
+def about(text: str) -> str:
+    """"name" for a page about one of the benchmarks, "log" for one that shows language models at work on questions, else ""."""
+    if NAME.search(text):
+        return "name"
+    if "gaia" in text.lower():
+        if GAIA.search(text) or GAIA_WORD.search(text) and ABOUT_MODELS.search(text) or GAIA_RUNS.search(text) and RUNS.search(text):
+            return "name"
+    if LOG.search(text) or ANSWER.search(text) and MODELS.search(text) and sum(bool(r.search(text)) for r in AT_WORK) >= 2:
+        return "log"
+    return ""
 
 
 def of_question(question: str) -> Set[int]:
@@ -124,12 +160,12 @@ class LeakFilter:
         return found[best] >= self.need[best], found[best], round(found[best] / self.size[best], 3)
 
     def reason(self, url: str, *texts: Optional[str]) -> str:
-        """Why a page must not be shown: "address", "question", "name", or "" if it may."""
+        """Why a page must not be shown: "address", "question", "name", "log", or "" if it may."""
         if self.address(url):
             return "address"
         if self.closest(*texts)[0]:
             return "question"
-        return "name" if any(NAME.search(t) for t in texts if t) else ""
+        return about("\n".join(t for t in texts if t))
 
 
 def read_sources(text: str) -> List[str]:
@@ -141,7 +177,8 @@ def read_sources(text: str) -> List[str]:
 def the_filter() -> LeakFilter:
     """The one that all evaluations use."""
     questions, sources = (DATA / "leak_questions.json").read_text(), (DATA / "leak_sources.txt").read_text()
-    rule = [PIECE, SHARE, LEAST, json.loads(questions), read_sources(sources), NAME.pattern]
+    wording = [NAME, GAIA, GAIA_WORD, GAIA_RUNS, RUNS, ABOUT_MODELS, LOG, ANSWER, MODELS, *AT_WORK]
+    rule = [PIECE, SHARE, LEAST, json.loads(questions), read_sources(sources), *(r.pattern for r in wording)]
     return LeakFilter((decode(q) for q in rule[3]["questions"]), rule[4], hashlib.sha256(json.dumps(rule).encode()).hexdigest()[:8])
 
 

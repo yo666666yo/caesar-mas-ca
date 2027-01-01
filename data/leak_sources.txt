@@ -121,3 +121,46 @@ paper 2610.29250
 paper 2611.07859
 paper 2611.25673
 paper 2612.44278
+
+# Added on 2027-01-01, before the filter was fixed: repositories, papers and pages in which an agent answers questions of GAIA or BrowseComp. They
+# were found by looking at every page in the caches of 2026-12-31 and 2027-01-01 that held the answer of a question whose search had found it.
+# Other parts of the same documents do not always have words that rolemas/leaks.py recognizes.
+repo camel-ai/camel
+repo GML-FMGroup/adk-gaia
+repo harbor-framework/harbor-index
+repo M0rtzz/paper-notes
+repo marc-shade/agentic-system-oss
+repo princeton-pli/hal-harness
+repo RUC-NLPIR/DeepAgent
+repo ServiceNow/TapeAgents
+repo UKGovernmentBEIS/inspect_evals
+repo will-rice/llm-self-improvement-papers
+repo zhaoyang97/Paper-Notes
+text ^[a-z]+:/+[^/]*(github|gitlab|gitcode|gitee|zread|deepwiki)[^/]*/[^?]*(?<!user.)(?<!user)(?<!ssh.)agent
+site hub.harborframework.com
+site osworld-v2-monitor.xlang.ai
+site trajectories.hcompany.ai
+site hjfy.top
+text askfilo\.com/user-question-answers-smart-solutions/to-help-demonstrate-the-type-of-data
+text (chatgpt\.com|grok\.com|x\.ai|gemini\.google\.com|claude\.ai|perplexity\.ai|kimi\.com|poe\.com)/(share|search|page|s)/
+text openreview\.net/.*(04jkpdicnp|hyejvl5c6c|jsycljcnih|mfpddpugki|o4pliptuys|uuqe182z38|gl7cy5cpqi|pwcdc5kx4e)
+text 4f58317d0a031c0e69ffb872692b1f76aee25e31|f1f9962f76581ce8bf38d04c6d6c96b1|c009c47aa8e49fd4b16ece824bb7a7d9f42ff53a
+text researchgate\.net/publication/(394688690|403071771)(?!\d)
+paper 2505.16410
+paper 2508.05508
+paper 2508.07976
+paper 2510.06727
+paper 2510.08521
+paper 2510.08847
+paper 2512.06749
+paper 2601.15075
+paper 2602.03053
+paper 2605.06647
+paper 2605.14865
+paper 2605.16217
+paper 2605.22154
+paper 2606.14885
+paper 2607.23809
+paper 2608.09292
+paper 2608.24794
+paper 2610.17613
