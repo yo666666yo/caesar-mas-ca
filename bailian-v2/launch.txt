@@ -1,0 +1,1 @@
+bash -ceu 'set +x; umask 077; D=$(mktemp -d /tmp/rolemas24.XXXXXXXX); cd "$D"; cp /srv/rolemas/share/rolemas-v2-c7e140ee8231.tar bundle.tar; echo "c7e140ee82318e3a9103103c3ba138080e5b3252b7dfdd4637e9d99d3f898e87  bundle.tar" | sha256sum -c -; tar --no-same-owner -xf bundle.tar; export RM_NGPU=2; exec bash ./launch.sh'
