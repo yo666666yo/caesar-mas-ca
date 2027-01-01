@@ -146,6 +146,7 @@ def same_settings(parts: Path, settings) -> None:
     new = parts / "settings.{}".format(os.getpid())             # several programs may do this at the same time (--share)
     before = json.loads(f.read_text()) if f.exists() else json.loads(text)
     before["config"] = {k: before["config"].get(k) for k in settings["config"]}
+    before.setdefault("numbered_web_v2", False)                 # begun before there was this option
     if before != json.loads(text):
         sys.exit("{} holds batches that were made with other settings. Delete this directory or choose another --out.".format(parts))
     new.write_text(text)
