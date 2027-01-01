@@ -2,14 +2,20 @@
 
 这份文档写给负责跑实验的 Codex，照着做就行。写于 2026-12-30，仓库是 `yo666666yo/caesar-mas-ca` 的 `main` 分支。以前发过的 BASELINES 和 HANDOFF 文档都以这一份为准。
 
+> **2026-12-31 更正，先看这里。**
+>
+> - **任务 A 先不要跑。** 两个 baseline 的 966 题已经在我们自己的机器（lch-dsw）上开跑，不用再跑一遍。
+> - 这份文档原来说「旧的 300 题和新的 966 题可以合成一个数」，这要看旧结果是哪一套规程跑的。2026-12-25 那一批结果用的是仓库以外改过的代码（`result.json` 里写着 `"protocol": "numbered-web-v2"`），搜索也不是 DeepSeek，**不能**和仓库代码跑出来的题合在一起。没有 `protocol` 这一项的结果才可以。第 3 节的检查已经改成看这一项。
+> - 主表最后用哪一套规程还没有定。任务 B 里的训练不受影响，评测请等负责人定了再跑：先用 `TRAIN_ONLY=1` 只训练。
+
 ## 1. 还剩什么
 
 论文主表有三个团队，在 GAIA（127 题）和 BrowseComp（1,266 题）上评测。BrowseComp 分成固定的 300 题和其余 966 题两次跑，最后合成一个数。
 
 | 团队 | GAIA 127 题 | BrowseComp 300 题 | BrowseComp 其余 966 题 |
 |---|---|---|---|
-| Qwen3-4B（baseline） | 已完成 | 已完成 | **任务 A** |
-| SearchSwarm-30B（baseline） | 已完成 | 已完成 | **任务 A** |
+| Qwen3-4B（baseline） | 已完成 | 已完成 | **任务 A**（已在跑，见上面的更正） |
+| SearchSwarm-30B（baseline） | 已完成 | 已完成 | **任务 A**（已在跑，见上面的更正） |
 | RoleMAS（我们的方法） | **任务 B** | **任务 B** | **任务 B** |
 
 - **任务 A**：补两个 baseline 的 966 题。只有推理，要联网，要 DeepSeek key。
@@ -42,14 +48,14 @@ pip install -r requirements.txt
 
 拉完以后，仓库里应当有 `HANDOFF.md` 和 `rolemas/corpus.py`。
 
-顺便看一下上次的结果是用哪一版代码跑的：
+再看一下上次的结果能不能和这份代码跑出来的题合在一起：
 
 ```bash
 export RESULTS=<上次的结果目录>
-git merge-base --is-ancestor d8cf435 "$(head -n 1 $RESULTS/commit.txt)" && echo "可以合并"
+grep -l '"protocol"' $RESULTS/*/result.json || echo "可以合并"
 ```
 
-`d8cf435` 之后，团队怎么答题、怎么搜索、怎么判分都没有变过，所以旧的 300 题和新的 966 题可以合成一个数。没有打印 `可以合并`，或者没有 `commit.txt` 这个文件，不影响开跑，但要把 `commit.txt` 的内容（或者说明没有这个文件）告诉负责人。
+打印 `可以合并` 才能用这个目录接着补题。如果打印的是文件名，这些结果是用另一套规程跑的，停下来告诉负责人，不要往这个目录里补。只看 `commit.txt` 不够：2026-12-25 那一批写的也是仓库里的提交，但跑的是改过的代码。
 
 ## 4. 任务 A：两个 baseline 的 966 题
 
