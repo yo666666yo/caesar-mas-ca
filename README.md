@@ -11,12 +11,13 @@
 **现状**
 
 - 我们的方法还没有训练过。两个 baseline 已经跑完 GAIA 的 127 题和 BrowseComp 的 300 题，BrowseComp 其余 966 题 2026-12-31 开始跑。仓库里没有结果数字。
-- **baseline 的结果有两批，不能混用。** 一批是用仓库代码跑的。2026-12-25 那一批用的是改过的评测规程和另一个搜索服务，`result.json` 里写着 `"protocol": "numbered-web-v2"`，这个分支上有它的代码，也有接 DeepSeek 搜索的版本，见第三节的「v2 评测规程」。主表最后用哪一套还没定。
-- 单测共 149 个，含依赖 torch 的 32 个，全部通过。其中 2 个用多个进程模拟多张卡：3 个进程一起算出的更新、分数和读数与单进程一致，断点续跑和换进程数续跑也一致。
+- **以前跑出来的评测分数都不能直接用。** 搜题目里的词会直接搜到别人公开的原题和答案，以前的评测都没有过滤。2026-12-31 跑的 966 题里，两组各有九成上下的题搜到了原题，分数不能用；更早的结果存疑、待查。这个分支有过滤，见第三节的「泄题过滤」。
+- **baseline 的旧结果有两批，不能混用。** 一批是用仓库代码跑的。2026-12-25 那一批用的是改过的评测规程和另一个搜索服务，`result.json` 里写着 `"protocol": "numbered-web-v2"`，这个分支上有它的代码，也有接 DeepSeek 搜索的版本，见第三节的「v2 评测规程」。主表最后用哪一套还没定。
+- 单测共 159 个，含依赖 torch 的 32 个，全部通过。其中 2 个用多个进程模拟多张卡：3 个进程一起算出的更新、分数和读数与单进程一致，断点续跑和换进程数续跑也一致。
 - 完整流程（训练、断点续跑、评测、冒烟脚本、离线检索服务）只在 CPU 上用随机初始化的小模型跑通过（Planner 用的是同样结构的 MoE 小模型）。**没有在 GPU 上、也没有用真正的权重跑过**，显存和耗时都没有实测。DeepSeek 的搜索、打开网页和判分已经用真的 key 单独试过，都正常。离线检索的真实数据只核对过格式：1488 万个向量的顺序逐条对过，语料抽看了三个文件，整个索引没有真的建过。出错请把报错发回来，不要自己改代码绕过去。
 - **之前拉过代码的请先 `git pull`，再用原来的目录重跑一遍第 2 步的下载命令**（会多下约 170 GB，并更新 `paths.sh`）。2026-12-27 改了两件事：
   - **训练数据从 BrowseComp-Plus 换成 OpenResearcher**，训练时搜的语料也换成它自带的 1488 万篇网页，检索从 BM25 换成向量检索。训练要从头开始，脚本会拒绝从旧存档续跑。以前下载的 BrowseComp-Plus 和 BM25 索引用不到了，可以删。
-  - **BrowseComp 从 300 题扩到全部 1,266 题**。评测的 prompt、轮数、搜索和判分都没有改，用仓库代码跑完的 GAIA 127 题和 BrowseComp 300 题继续有效，每组只补其余 966 题，见 [BASELINES.md](BASELINES.md)。
+  - **BrowseComp 从 300 题扩到全部 1,266 题**。评测的 prompt、轮数、搜索和判分都没有改，（旧结果没有过滤泄漏，见上面。）
 
 ## 一、跑主实验
 
@@ -140,7 +141,7 @@ nohup bash scripts/run_main.sh > main.log 2>&1 &           # 默认用这台机�
 ### 单测和冒烟测试（可选，主实验不需要）
 
 ```bash
-python -m unittest discover -s tests -t .          # 149 个单测，约一分钟，不下载东西
+python -m unittest discover -s tests -t .          # 159 个单测，约一分钟，不下载东西
 bash scripts/smoke.sh                              # 全部显卡，和正式训练走同样的路；也可以写 0,1,2,3,4,5,6,7
 ```
 
@@ -208,6 +209,20 @@ bash scripts/run_eval.sh          # 全部显卡；3 个系统，GAIA 和 Browse
 - **推理时剪枝**：`--planner-model $OURS/planner --worker-model $OURS/worker --aggregator-model $MODEL --prune-threshold <阈值>`，预期单读分低于阈值的子任务不执行（每份计划至少留最高的一行）。读数是训练出来的，所以 Worker 模型要用我们的 checkpoint。`result.json` 的 `greedy_cost` 里有每题实际执行的 Worker 数、工具调用数、每个 Worker 的步数和对话长度、各角色的生成 token 数。
 - 搜索结果按请求内容缓存在 `$CACHE`，所有系统共用一个目录，同一个 query 看到的网页就是同一份，重跑不会再发请求。
 - 解码是 greedy；`--samples 4` 另加 4 次采样（avg@4、pass@4）。
+
+### 泄题过滤（一直打开，没有开关）
+
+网上有很多别人公开的评测日志和解密题库，搜题目里的词会直接搜到原题，旁边大多就是答案。2026-12-31 跑的 966 题里，两组各有九成上下的题搜到了原题。所以联网工具拿到结果以后，先丢掉下面两种网页，再取前 3 条给 Worker，也只缓存过滤后的结果（`leaks.py`，接在 `tools.py` 里）：
+
+- **地址在封禁名单里**：`data/leak_sources.txt`，Hugging Face 整站和镜像、r.jina.ai、47 个 GitHub 仓库、印了题目的论文，以及地址里带 browsecomp 的。
+- **正文里有题目**：含有 BrowseComp 1,266 题或 GAIA validation 165 题中某一题 30% 以上的 8 词片段，按接口返回的全文算。题目里引用的长原文不算，不然会删掉原文出处。一个网页有一段露了题，同一次搜索里它的其他段也丢掉。
+
+`data/leak_questions.json` 里只有片段的编号，没有题目文字。两个文件和门槛对 v1、v2 和所有团队都一样，运行中不变。它们的版本号写进缓存的键和 `result.json` 的 `leak_filter`，所以旧缓存不会被读到，没有过滤的旧结果也不能和新结果放进同一张表。改了名单或门槛，所有团队都要重跑。
+
+- **请求数**：每次搜索先要 20 条，过滤后不足 3 条才再要 50 条，这时多花一次请求。DeepSeek 按成功的请求数收费，和要几条无关。
+- **统计**在 `tool_stats`：`searches_with_dropped_hits` 是有多少次搜索丢过东西，`dropped_hits_address`、`dropped_hits_question`、`dropped_hits_page` 是按哪条规则丢了多少条，`dropped_pages` 是打开网页时丢的。
+- **离线检查旧缓存**：`python -m rolemas.leaks scan <缓存目录> --out drops.jsonl`，逐个网页写出丢不丢、为什么、重合多少，不写题目文字。
+- 在 2026-12-31 那次的缓存上试过：含有一道题一半以上文字的 5,473 个网页片段全部丢掉；按正文丢掉、又不在名单里的 15 个，都是把查询原样回显的搜索页。没有被丢的网页和任何题目的重合最高 29%，也是回显的搜索页，正当证据最高 14%。只有答案、没有题目文字、又不在名单里的网页，这个过滤认不出来。
 
 ### v2 评测规程（可选，默认还是 v1）
 
@@ -342,12 +357,13 @@ rolemas/
   shards.py       多卡：全参数训练，权重、梯度和优化器状态切开放在所有卡上（torch）
   lora.py         不到 6 张卡时 Planner 的 LoRA（torch）
   train.py        训练入口        evaluate.py  评测入口
+  leaks.py        泄题过滤：不让团队看到含基准题目的网页
   tools.py        联网搜索，离线检索的客户端    data.py  数据集      judge.py  判分
   corpus.py       训练时的离线检索：建索引、检索服务
   config.py       全部超参          runtime.py、policy_batches.py、stats.py  小工具
 configs/          default.json 和消融配置
 scripts/          run_main.sh（主实验一条命令）、run_baselines.sh（只跑两个 baseline）、download_assets.py、smoke.sh、run_train.sh、
                   run_eval.sh、collect_results.py、request_limit.py
-tests/            CPU 单测（149 个，其中 32 个需要 torch）
+tests/            CPU 单测（159 个，其中 32 个需要 torch）
 bailian-v2/       2026-12-25 那次 baseline 作业的记录，现在用不到
 ```
