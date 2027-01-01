@@ -7,7 +7,7 @@
 # The two baselines need no training: scripts/run_baselines.sh runs them alone, and this script skips what they have finished.
 #
 #   source /data/rolemas/paths.sh
-#   ls ~/.rolemas/bailian_key ~/.rolemas/bailian_workspace       # Model Studio: web search and grading in the evaluation (scripts/env.sh)
+#   export DEEPSEEK_KEY_FILE=...                              # or DEEPSEEK_API_KEY: web search and grading in the evaluation
 #   nohup bash scripts/run_main.sh > main.log 2>&1 &          # all GPUs of the machine; or a list like 0,1,2,3,4,5,6,7
 #
 # Several machines: see scripts/run_train.sh. Only the first one goes on with the evaluation.
@@ -19,7 +19,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/env.sh"
 need SWARM MODEL TRAIN INDEX EMBEDDER
 TRAIN_ONLY=${TRAIN_ONLY:-}
-[ -n "$TRAIN_ONLY" ] || { need GAIA BC_CSV CACHE; need_keys; }
+[ -n "$TRAIN_ONLY" ] || need GAIA BC_CSV CACHE DEEPSEEK_API_KEY
 [ -e "$SWARM/config.json" ] || { echo "$SWARM is not there; download it (61 GB) with
   python scripts/download_assets.py --root <root> --only swarm" >&2; exit 1; }
 GPU=${*:-}

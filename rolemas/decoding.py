@@ -192,13 +192,8 @@ def converse(model, chats: List[Conversation], act: Callable, max_new: int, gree
             hidden = cache.read(model.body, [fresh[i] for i in rows], model.tok.pad_token_id)
             writing = [True] * len(rows)
             while True:
-                if greedy and hasattr(chats[rows[0]], "plan_spec"):
-                    from .plan_format import choose
-                    tokens, values = choose(model, hidden, chats, rows, begun, max_new, audit=True)
-                else:
-                    tokens = model.next_tokens(hidden, greedy)
-                    values = tokens.tolist()
-                for b, t in enumerate(values):
+                tokens = model.next_tokens(hidden, greedy)
+                for b, t in enumerate(tokens.tolist()):
                     if writing[b]:
                         ids = chats[rows[b]].ids
                         ids.append(t)

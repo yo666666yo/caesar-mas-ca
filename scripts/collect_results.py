@@ -4,7 +4,6 @@
 
 BrowseComp is evaluated in two parts, the fixed 300 questions (browsecomp) and the other 966 (browsecomp_rest). BC is the accuracy on
 all 1,266 and stays empty until both parts are there; BC-300 is that on the 300, for comparisons with the ablations.
-The results must come from one protocol (bailian-v2/README.md): with results of v1 and v2 there is no table.
 """
 from __future__ import annotations
 
@@ -36,21 +35,8 @@ def pct(x):
     return "  --  " if x is None else "{:6.2f}".format(100 * x)
 
 
-def protocols(root):
-    """protocol -> the evaluations of the table that were made with it; v1 has no name in result.json."""
-    out = {}
-    for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
-        if name.startswith(("gaia_", "browsecomp_")) and load(root, name):
-            out.setdefault(load(root, name).get("protocol", "v1"), []).append(name)
-    return out
-
-
 def main():
     root = sys.argv[1] if len(sys.argv) > 1 else "results"
-    made = protocols(root)
-    if len(made) > 1:
-        sys.exit("The results in {} come from different protocols and cannot be compared:\n{}".format(
-            root, "\n".join("  {}: {}".format(p, ", ".join(names)) for p, names in made.items())))
     systems = [("qwen3", "Qwen3-4B / Qwen3-4B"), ("swarm", "SearchSwarm-30B / Qwen3-4B"), ("ours", "RoleMAS / RoleMAS")]
     more = [("ours_planner", "RoleMAS / Qwen3-4B"), ("ours_worker", "SearchSwarm-30B / RoleMAS")]      # printed once they exist
     systems += [s for s in more if any(load(root, "{}_{}_decompose".format(b, s[0])) for b in ("gaia", "browsecomp"))]
@@ -76,7 +62,6 @@ def main():
             cells.append("{:.1f}".format(r["greedy_rounds"]["mean"]) if r.get("greedy_rounds") else "--")
         note = "" if all_of_bc[key] or cells[3] == "--" else ", only the 300 questions"
         print("{:26s} | GAIA {} ({}) | BrowseComp {} ({}{})".format(name, *cells, note))
-    print("\nProtocol: {}".format(*made or ["--"]))
 
 
 if __name__ == "__main__":

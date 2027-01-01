@@ -4,8 +4,7 @@ evaluations that are not finished should need.
     python scripts/request_limit.py <results> <cache> qwen3 swarm        prints the limit; the estimate goes to stderr
 
 What a question needs is taken from the finished evaluations of the same team, for our own team from those of the team it starts from.
-Without any there is nothing to go by, and the limit is 100,000 requests in total. The costs are only known for DeepSeek
-(SEARCH=deepseek, 0.75 USD for 1,000 requests); Model Studio has its own prices for searching and for reading a page.
+Without any there is nothing to go by, and the limit is 100,000 requests in total (75 USD for the search of DeepSeek).
 """
 from __future__ import annotations
 
@@ -14,7 +13,7 @@ import os
 import sys
 
 QUESTIONS = {"gaia": 127, "browsecomp": 300, "browsecomp_rest": 966}
-USD = {"deepseek": 0.75 / 1000}
+USD = 0.75 / 1000
 
 
 def used(results: str, system: str) -> dict:
@@ -48,8 +47,6 @@ def limit(results: str, cache: str, systems) -> tuple:
 
 if __name__ == "__main__":
     most, so_far, need = limit(sys.argv[1], sys.argv[2], sys.argv[3:])
-    usd = USD.get(os.environ.get("SEARCH", ""))
-    print("web requests: {:,} so far; {}{}; it stops at {:,}".format(
-        so_far, "no estimate for the rest" if need is None else "the rest should need about {:,.0f}".format(need),
-        ", {:.0f} USD".format(need * usd) if usd and need is not None else "", most), file=sys.stderr)
+    print("web requests: {:,} so far; {}; it stops at {:,}".format(so_far, "no estimate for the rest" if need is None else
+          "the rest should need about {:,.0f}, {:.0f} USD".format(need, need * USD), most), file=sys.stderr)
     print(most)

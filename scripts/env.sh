@@ -7,14 +7,9 @@
 #   RUNS      output directory of training runs            (default: ./runs)
 #   RESULTS   output directory of evaluations              (default: ./results)
 #   PY        python                                       (default: python)
-# Keys (evaluation only). SEARCH says which service searches the web:
-#   bailian   (default) Alibaba Cloud Model Studio searches the web, reads the pages and grades the answers, with the v2 protocol: the
-#             baselines of the main table were run like this (bailian-v2/README.md). Key and workspace id are read from the files
-#             BAILIAN_KEY_FILE and BAILIAN_WORKSPACE_FILE (default: ~/.rolemas/bailian_key, ~/.rolemas/bailian_workspace; mode 600).
-#   deepseek  the first protocol (v1), with the services of DeepSeek. Either export DEEPSEEK_API_KEY yourself, or point
-#             DEEPSEEK_KEY_FILE at a file with mode 600; it is read into the environment here and never echoed or logged.
-#   tavily    v1 with Tavily as the search: the same with TAVILY_API_KEY / TAVILY_KEY_FILE; DeepSeek still grades.
-# Results of v1 and v2 do not belong into one table.
+# Key (evaluation only): DeepSeek searches the web and grades the answers. Either export DEEPSEEK_API_KEY yourself, or point
+# DEEPSEEK_KEY_FILE at a file with mode 600; it is read into the environment here and never echoed or logged. The same with
+# TAVILY_API_KEY / TAVILY_KEY_FILE, which is only needed with SEARCH=tavily.
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PY=${PY:-python}
 RUNS=${RUNS:-$ROOT/runs}
@@ -54,33 +49,5 @@ engine_start() {
   ENGINE_FLAGS="--search corpus --index 127.0.0.1:$port"
 }
 engine_stop() { [ -z "$ENGINE" ] || kill "$ENGINE" 2> /dev/null; ENGINE=""; }
-# The services of v2 (bailian-v2/serve.py): one program that holds the key. broker_start <log> <file for the number of requests> waits until
-# it is ready. It stops with the script. If RM_SOCKET and RM_JUDGE are set, the one that is running there is used.
-export SEARCH=${SEARCH:-bailian}
-BROKER=""
-broker_start() {
-  [ -z "${RM_SOCKET:-}" ] || { need RM_JUDGE; export RM_SOCKET RM_JUDGE DEEPSEEK_API_KEY=local-broker; return 0; }
-  BROKER_DIR=$(mktemp -d /tmp/rolemas.XXXXXXXX) || return 1
-  $PY "$ROOT/bailian-v2/serve.py" --dir "$BROKER_DIR" --usage "$2" --follow >> "$1" 2>&1 &
-  BROKER=$!
-  until [ -s "$BROKER_DIR/judge" ]; do
-    kill -0 "$BROKER" 2> /dev/null || { tail -n 3 "$1" >&2; return 1; }
-    sleep 1
-  done
-  export RM_SOCKET=$BROKER_DIR/service.sock RM_JUDGE=$(cat "$BROKER_DIR/judge") DEEPSEEK_API_KEY=local-broker
-}
-broker_stop() { [ -z "$BROKER" ] || { kill "$BROKER"; wait "$BROKER"; rm -rf "$BROKER_DIR"; } 2> /dev/null; BROKER=""; }
-trap 'engine_stop; broker_stop' EXIT
-# The keys of the evaluation, checked before anything else starts.
-need_keys() {
-  case $SEARCH in
-    bailian)  [ -z "${RM_SOCKET:-}" ] || return 0
-              for f in "${BAILIAN_KEY_FILE:-$HOME/.rolemas/bailian_key}" "${BAILIAN_WORKSPACE_FILE:-$HOME/.rolemas/bailian_workspace}"; do
-                [ -s "$f" ] || { echo "$f is not there; it is needed for the web search and the grading, see bailian-v2/README.md" >&2; exit 1; }
-              done ;;
-    deepseek) need DEEPSEEK_API_KEY ;;
-    tavily)   need DEEPSEEK_API_KEY TAVILY_API_KEY ;;
-    *)        echo "unknown SEARCH=$SEARCH" >&2; exit 1 ;;
-  esac
-}
+trap engine_stop EXIT
 need() { for v in "$@"; do [ -n "${!v:-}" ] || { echo "environment variable $v is not set" >&2; exit 1; }; done; }
