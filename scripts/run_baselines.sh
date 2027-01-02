@@ -13,7 +13,7 @@
 # Optional: MAX_REQUESTS (0: no limit): it stops when so many web requests have been sent in total, those of earlier runs included.
 #           Default: see scripts/request_limit.py.
 #           EXTRA: more arguments for rolemas.evaluate.
-#           PROTOCOL=v2: the other protocol, see scripts/run_eval.sh. It needs its own $RESULTS.
+#           PROTOCOL=v1: the earlier protocol instead of v2, see scripts/run_eval.sh. It needs its own $RESULTS.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/env.sh"

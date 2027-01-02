@@ -16,8 +16,9 @@
 # Key: DEEPSEEK_API_KEY in the environment (or DEEPSEEK_KEY_FILE, see scripts/env.sh), for the web search and for grading.
 # BrowseComp comes in two parts: "browsecomp", the fixed 300 questions, which are enough for the ablations, the role table and the control
 # mode, and "browsecomp_rest", the other 966. The table at the end puts them together.
-# PROTOCOL=v2 evaluates with --numbered-web-v2 (README, "v2"); the default is v1. All teams of a table need the same protocol, the same
-# search and the same filter against leaked questions, so results made in another way in $RESULTS stop the script; MIXED=1 goes on all the same.
+# The protocol is v2, that of the paper (--numbered-web-v2, see README); PROTOCOL=v1 gives the earlier one. All teams of a table need the
+# same protocol, the same search and the same filter against leaked questions, so results made in another way in $RESULTS stop the script;
+# MIXED=1 goes on all the same.
 # Optional: SYSTEMS (default "qwen3 swarm ours"), BENCHES (default "gaia browsecomp browsecomp_rest"),
 #           MODES (default "decompose control"), EXTRA (more arguments, e.g. "--config configs/ablations/single_round.json").
 # Start it again after an interruption: finished evaluations are skipped, unfinished ones go on after their last finished batch.
@@ -26,7 +27,7 @@ set -u
 need MODEL CACHE DEEPSEEK_API_KEY
 SEARCH=${SEARCH:-deepseek}                              # the same service for all teams that are compared
 [ "$SEARCH" != tavily ] || need TAVILY_API_KEY
-PROTOCOL=${PROTOCOL:-v1}
+PROTOCOL=${PROTOCOL:-v2}
 case $PROTOCOL in
   v1) v2="" ;;
   v2) v2=--numbered-web-v2 ;;
