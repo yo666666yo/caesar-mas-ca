@@ -289,7 +289,7 @@ class TrainTest(unittest.TestCase):
             best = sorted(DOCS, key=lambda d: -len(words & set(d[1].split())))[:body["count"]]
             return {"results": [{"url": "https://films.org/" + i, "title": i, "summary": "", "content": "[Films](/) " + t} for i, t in best]}
         with patch.object(tools, "_post", web), patch.dict("os.environ", {"DEEPSEEK_API_KEY": "x"}), \
-                patch.object(judge.LLMJudge, "_one", lambda j, prompt: "correct: yes"):
+                patch.object(judge.LLMJudge, "_one", lambda j, prompt, again=0, keep=True: "correct: yes"):
             for out in ("web", "again"):
                 self.run_main(evaluate, "--bench", "jsonl", "--data", str(self.d / "dev.jsonl"), "--search", "deepseek", "--cache",
                               str(self.d / "cache"), "--judge", "deepseek", "--device", "cpu", "--out", str(self.d / out),

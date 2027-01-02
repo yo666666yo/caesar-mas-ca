@@ -11,11 +11,13 @@ Neither is used to compute training credit: credit uses only the Aggregator's pr
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
 import string
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -118,42 +120,114 @@ def parse_correct(reply: str) -> Optional[bool]:
 
 
 class LLMJudge:
+    """Every reply is written to the file `saved` as soon as it is there and is asked for only once, so a grading that stopped goes on from
+    there and no reply is paid for twice. When the service says that it gets too many requests (429) or is overloaded (503), all requests
+    wait and are sent again, however often that happens; the grading only stops when no reply has come for PATIENCE seconds."""
+
+    PATIENCE = 3600.0
+
     def __init__(self, base_url: str = DEEPSEEK_URL, model: str = DEEPSEEK_MODEL, key_env: str = DEEPSEEK_KEY_ENV,
-                 max_tokens: int = 16384, timeout: float = 600.0, retries: int = 6, workers: int = 32):
+                 max_tokens: int = 16384, timeout: float = 600.0, retries: int = 6, workers: int = 4, saved: str = ""):
+        """workers: requests at the same time. DeepSeek allows 500 for this model, but 32 were refused for an account on 2027-01-01."""
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.model, self.max_tokens, self.timeout, self.retries, self.workers = model, max_tokens, timeout, retries, workers
         self.key = os.environ.get(key_env, "")
         if not self.key:
             raise RuntimeError("environment variable {} is not set".format(key_env))
-        self.stats = {"requests": 0, "failures": 0, "unparsed": 0}
+        self.stats = {"requests": 0, "failures": 0, "unparsed": 0, "from_disk": 0, "told_to_wait": 0}
+        self.lock, self.stopped = threading.Lock(), ""
+        self.pause, self.resume, self.last_reply = 0.0, 0.0, time.time()
+        self.saved = str(saved)
+        self.replies: Dict[str, str] = self._load()
 
-    def _one(self, prompt: str) -> str:
+    def _load(self) -> Dict[str, str]:
+        replies = {}
+        if self.saved and os.path.exists(self.saved):
+            with open(self.saved, "rb") as f:
+                for line in f:
+                    try:
+                        row = json.loads(line)
+                        replies[row["key"]] = row["reply"]
+                    except (ValueError, KeyError, TypeError):           # the program was stopped while it wrote this line
+                        continue
+        return replies
+
+    def _save(self, key: str, reply: str) -> None:
+        with self.lock:
+            self.replies[key] = reply
+            if self.saved:
+                with open(self.saved, "a+b") as f:
+                    if f.tell() and (f.seek(-1, os.SEEK_END), f.read(1))[1] != b"\n":
+                        f.write(b"\n")                                  # end the line that was cut off
+                    f.write(json.dumps({"key": key, "reply": reply}, ensure_ascii=False).encode() + b"\n")
+
+    def _stop(self, why: str) -> None:
+        """No more requests, also not by the threads that are still running."""
+        self.stopped = why
+        raise ServiceError(why)
+
+    def _wait(self) -> float:
+        """Until requests may be sent again; returns when this one is sent."""
+        with self.lock:
+            wait = self.resume - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        if self.stopped:
+            self._stop(self.stopped)
+        return time.time()
+
+    def _slow_down(self, sent: float, after: str) -> None:
+        with self.lock:
+            self.stats["told_to_wait"] += 1
+            if sent >= self.resume:                                     # not if it was on its way when the others were told to wait
+                self.pause = float(after) if after.isdigit() else min(60.0, max(1.0, 2 * self.pause))
+                self.resume = time.time() + self.pause
+            waited = time.time() - self.last_reply
+        if waited > self.PATIENCE:
+            self._stop("the judge {} has only told us to wait for {:.0f} minutes".format(self.model, waited / 60))
+
+    def _one(self, prompt: str, again: int = 0, keep: bool = True) -> str:
+        """again: how often this prompt got a reply without a verdict before; then a new reply is wanted, not the saved one."""
+        key = hashlib.sha256(json.dumps([self.model, self.max_tokens, prompt, again]).encode()).hexdigest()
+        if keep and key in self.replies:
+            self.stats["from_disk"] += 1
+            return self.replies[key]
         body = json.dumps({"model": self.model, "messages": [{"role": "user", "content": prompt}],
                            "temperature": 0.0, "max_tokens": self.max_tokens}).encode()
-        error = ""
-        for attempt in range(self.retries):
+        error, failed = "", 0
+        while failed < self.retries:
+            sent = self._wait()
             try:
                 self.stats["requests"] += 1
                 req = urllib.request.Request(self.url, body, {"Content-Type": "application/json",
                                                               "Authorization": "Bearer " + self.key, **AGENT})
                 with urllib.request.urlopen(req, timeout=self.timeout) as f:
-                    return json.loads(f.read())["choices"][0]["message"]["content"] or ""
+                    reply = json.loads(f.read())["choices"][0]["message"]["content"] or ""
+                if keep:
+                    self._save(key, reply)
+                self.pause, self.last_reply = 0.0, time.time()
+                return reply
             except urllib.error.HTTPError as exc:
+                if exc.code in (429, 503):                              # it is not about this request: wait, and do not count it as failed
+                    self._slow_down(sent, (exc.headers or {}).get("Retry-After") or "")
+                    continue
                 error = "HTTP {}".format(exc.code)
                 if exc.code in (401, 402, 403, 404):
                     why = {401: ", wrong key", 402: ", no balance left"}.get(exc.code, "")
-                    raise ServiceError("the judge {} refuses to answer: {}{}".format(self.model, error, why)) from None
+                    self._stop("the judge {} refuses to answer: {}{}".format(self.model, error, why))
                 if exc.code in (400, 422):              # this text is not accepted, now or later
                     self.stats["failures"] += 1
                     return ""
             except Exception as exc:  # noqa: BLE001 - timeouts, broken connections, incomplete replies
                 error = type(exc).__name__
-            time.sleep(min(30.0, 2.0 ** attempt))
-        raise ServiceError("the judge {} did not answer {} times in a row: {}".format(self.model, self.retries, error))
+            failed += 1
+            time.sleep(min(30.0, 2.0 ** (failed - 1)))
+        self._stop("the judge {} did not answer {} times in a row: {}".format(self.model, self.retries, error))
 
     def check(self) -> None:
         """One request, so that a wrong key shows before the evaluation and not after it."""
-        self._one("Reply with the word yes.")
+        self.last_reply = time.time()
+        self._one("Reply with the word yes.", keep=False)
 
     def grade(self, items: Sequence[Dict]) -> List[Optional[bool]]:
         """items: {"question", "response", "answer"}. Returns True / False, or None when no reply can be read (counted, and scored
@@ -162,10 +236,11 @@ class LLMJudge:
         prompts = [GRADER_TEMPLATE.format(question=x["question"], response=x["response"], correct_answer=x["answer"])
                    for x in items]
         out: List[Optional[bool]] = [None] * len(prompts)
+        self.last_reply = time.time()                   # the time that the teams needed for their answers does not count as waiting
         for attempt in range(5):
             todo = [i for i, verdict in enumerate(out) if verdict is None]
             with ThreadPoolExecutor(self.workers) as ex:
-                replies = list(ex.map(self._one, [prompts[i] + (REMINDER if attempt else "") for i in todo]))
+                replies = list(ex.map(self._one, [prompts[i] + (REMINDER if attempt else "") for i in todo], [attempt] * len(todo)))
             for i, reply in zip(todo, replies):
                 out[i] = parse_correct(reply)
         self.stats["unparsed"] += sum(verdict is None for verdict in out)
