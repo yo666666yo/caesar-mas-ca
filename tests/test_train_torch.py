@@ -11,6 +11,7 @@ resuming and evaluation. Skipped when torch, transformers or pyarrow is not inst
 from __future__ import annotations
 
 import contextlib
+import functools
 import io
 import json
 import os
@@ -20,6 +21,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+from tests import tiny
 
 try:
     import pyarrow  # noqa: F401
@@ -33,56 +36,46 @@ except Exception:  # noqa: BLE001
 PEOPLE = {"nolan": "1970", "villeneuve": "1967", "gerwig": "1983", "kurosawa": "1910", "varda": "1928", "leone": "1929"}
 DOCS = [("d{}".format(i), "{0} was born in {1} and {0} directed many films".format(n, y))
         for i, (n, y) in enumerate(PEOPLE.items())]
-TAGS = ["<search>nolan</search>", "<search>gerwig</search>", "<open>d0</open>"]
-SPECIALS = ["<pad>", "<|im_end|>", "<unk>", "<|box_start|>", "<|box_end|>", "<|system|>", "<|user|>", "<|assistant|>"]
+TAGS = ["<search>nolan</search>", "<search>gerwig</search>", "<open>1</open>"]
+
+
+@functools.lru_cache(None)
+def tokenizer():
+    from rolemas import prompts
+
+    texts = [v for v in vars(prompts).values() if isinstance(v, str)] + [t for _, t in DOCS] * 9
+    plans = ["1. find birth year of {0} (uses report 1.1)\n2. search films by {0}\n".format(n) for n in PEOPLE]
+    return tiny.tokenizer(texts + plans * 9, TAGS + ["<answer>{}</answer>".format(y) for y in PEOPLE.values()])
 
 
 def tiny_qwen(directory: str, seed: int, experts: bool = False) -> None:
     """experts: a mixture-of-experts model like SearchSwarm-30B-A3B."""
-    from tokenizers import Tokenizer
-    from tokenizers.models import WordLevel
-    from tokenizers.pre_tokenizers import WhitespaceSplit
-    from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
-
-    words = sorted({w for _, t in DOCS for w in t.split()} | set("1. 2. 3. 4. find birth year of search films by DONE (uses report 1.1)".split())
-                   | {"<answer>{}</answer>".format(y) for y in PEOPLE.values()} | {"<report>", "</report>", "Evidence:", *TAGS})
-    tk = Tokenizer(WordLevel({w: i for i, w in enumerate(SPECIALS + words)}, unk_token="<unk>"))
-    tk.pre_tokenizer = WhitespaceSplit()
-    tok = PreTrainedTokenizerFast(tokenizer_object=tk, pad_token="<pad>", eos_token="<|im_end|>", unk_token="<unk>",
-                                  additional_special_tokens=SPECIALS[3:])
-    tok.chat_template = ("{% for m in messages %}<|{{ m['role'] }}|> {{ m['content'] }} <|im_end|> {% endfor %}"
-                         "{% if add_generation_prompt %}<|assistant|>{% endif %}")
-    tok.save_pretrained(directory)
-    torch.manual_seed(seed)
-    shape = dict(vocab_size=len(tok), hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
-                 num_key_value_heads=2, head_dim=8, eos_token_id=1, pad_token_id=0)
-    if experts:
-        model = Qwen3MoeForCausalLM(Qwen3MoeConfig(num_experts=4, num_experts_per_tok=2, norm_topk_prob=True, moe_intermediate_size=32,
-                                                   tie_word_embeddings=False, **shape))
-    else:
-        model = Qwen3ForCausalLM(Qwen3Config(tie_word_embeddings=True, **shape))
-    model.save_pretrained(directory)
+    tiny.save_model(directory, tokenizer(), seed, experts)
 
 
 def reply(p, greedy):
     """A reply in the format the conversation p asks for; what a plan says depends only on torch's seed."""
-    if "You lead a research team" in p:
-        names = [n for n in PEOPLE if n in re.search(r"Question:\s*([^<]*)", p).group(1)]
+    planner, review = "You lead a research team" in p, "reviewing stalled research" in p
+    if planner or review:
+        names = [n for n in PEOPLE if n in re.search(r"Question:\s*([^\n<]*)", p).group(1)]
         pool = ["find birth year of {}".format(n) for n in names] + ["search films by {}".format(names[0])]
         order = [0, 1, 2] if greedy else torch.randperm(3).tolist()
         rounds = len(re.findall(r"Round \d+ of at most", p))
-        if rounds:                                      # DONE, or one more look that continues report 1.1
-            go_on = rounds < 2 if greedy else torch.rand(1) < 0.7
-            return "1. {} (uses report 1.1)".format(pool[order[0]]) if go_on else "DONE"
+        if rounds or review:                            # DONE, or one more look, which continues report 1.1 if this is not a review
+            go_on = rounds == 1 if greedy else torch.rand(1) < 0.7
+            plan = ("MORE\n1. {}" if review else "1. {} (uses report 1.1)").format(pool[order[0]])
+            return plan if go_on else "DONE"
         lines = [pool[i] for i in order][:2 if greedy else int(torch.randint(1, 4, (1,)))]
         return "\n".join("{}. {}".format(i + 1, s) for i, s in enumerate(lines))
     if "You write the team's final answer" in p:
         return "<answer>1970</answer>"
-    calls = p.count("Search results:")
-    if calls == 0 or not greedy and calls < 4 and torch.rand(1) < 0.5:          # one search or several
+    calls = p.count("Search results:\n[") + p.count("Page [")
+    if calls == 0 or not greedy and calls < 4 and torch.rand(1) < 0.5:          # one search or several, and a look into the first hit
+        if calls and torch.rand(1) < 0.5:
+            return "<open>{}</open>".format(re.search(r"Search results:\n\[([^\]]+)\]", p).group(1))
         return "<search>{}</search>".format(re.search(r"Your subtask:\n(.*)", p).group(1).split("<|")[0].strip())
-    docid, passage = re.search(r"Search results:\n\[([^\]]+)\][^\n]*\n([^\n]+)", p).groups()
-    return '<report>\nFinding: see the quote.\nEvidence: "{}" [{}]\n</report>'.format(" ".join(passage.split()[:5]), docid)
+    docid, passage = re.search(r"Search results:\n\[([^\]]+)\][^\n]*\n([^\n<]+)", p).groups()
+    return '<report>\nFinding: {0}.\nEvidence: "{0}" [{1}]\n</report>'.format(" ".join(passage.split()[:5]), docid)
 
 
 def scripted(policy, chats, act, max_new, greedy=False):
@@ -214,10 +207,13 @@ class TrainTest(unittest.TestCase):
             self.assertEqual((c["malformed"], sum(c["ended"].values())), (0, 6 + c["split"]))           # 2 questions x 3 roots, and the splits
             self.assertGreaterEqual(c["planner_samples"], 2 * 6)                                        # every root is decided on twice at least
             self.assertLessEqual(c["rounds"]["max"], 4)
+            self.assertEqual(r["update_info"]["planner"]["support_added"], 0)           # every plan has its format, and is trained in it
             self.assertTrue(all(r["gen_tokens"][role] > 0 for role in ("planner", "worker", "aggregator")))
         self.assertGreater(max(r["credit"]["uses"] for r in rows), 0)
         self.assertGreater(max(r["credit"]["split"] for r in rows), 0)
         self.assertGreater(max(r["credit"]["rounds"]["max"] for r in rows), 2)
+        asked, done = (sum(r["credit"]["reviews"][k] for r in rows) for k in ("asked", "done"))
+        self.assertTrue(0 < done < asked, (done, asked))                        # the teams are reviewed, and some of them go on
         self.assertEqual(sorted(p.name for p in (self.d / "full" / "final_model").iterdir()), ["planner", "worker"])
         samples = [json.loads(l) for l in (self.d / "full" / "samples.jsonl").read_text().splitlines()]
         for s in samples:
@@ -250,6 +246,9 @@ class TrainTest(unittest.TestCase):
         began.write_text(kept.replace('"worker_baseline": "stop"', '"remove_dependents": true'))
         with self.assertRaisesRegex(SystemExit, r"\(remove_dependents, worker_baseline\) and cannot be continued"):
             self.train("cut", *two)
+        began.write_text(kept.replace('"protocol": "numbered-web-v2",', ""))            # nor one of the v1 protocol
+        with self.assertRaisesRegex(SystemExit, r"\(protocol\) and cannot be continued"):
+            self.train("cut", *two)
         began.write_text(kept)
         questions = self.d / "train.jsonl"                      # nor one that was begun with other questions
         text = questions.read_text()
@@ -270,13 +269,14 @@ class TrainTest(unittest.TestCase):
         # the trained team, and the team with only the Planner replaced
         for name, worker_dir, turns in (("ours", self.d / "full" / "final_model" / "worker", ["--take-turns"]), ("planner_only", self.d / "base", [])):
             self.run_main(evaluate, "--bench", "jsonl", "--data", str(self.d / "dev.jsonl"), "--search", "corpus", "--index",
-                          self.address, "--judge", "none", "--device", "cpu", "--out", str(self.d / name),
+                          self.address, "--judge", "none", "--device", "cpu", "--out", str(self.d / name), "--numbered-web-v2",
                           "--planner-model", str(self.d / "full" / "final_model" / "planner"), "--worker-model", str(worker_dir),
                           "--aggregator-model", str(self.d / "base"), "--planner-base", str(self.d / "swarm"), *turns)
             r = json.loads((self.d / name / "result.json").read_text())
             self.assertEqual((r["n_questions"], r["greedy_cost"]["reports"]["verified"]), (1, 3))      # 2 Workers, then 1, then DONE
             rounds = r["greedy_rounds"]
             self.assertEqual((rounds["mean"], rounds["ended"]["done"], rounds["malformed"], rounds["wrong_to_right"]), (2.0, 1, 0, 0))
+            self.assertEqual(r["protocol"], "numbered-web-v2")
             self.assertEqual(sorted(r["greedy_accuracy_after_round"], key=int), ["1", "2", "4", "8", "20"])
             self.assertEqual(set(r["greedy_accuracy_after_round"].values()), {r["greedy_accuracy"]})
 
@@ -292,7 +292,7 @@ class TrainTest(unittest.TestCase):
                 patch.object(judge.LLMJudge, "_one", lambda j, prompt, again=0, keep=True: "correct: yes"):
             for out in ("web", "again"):
                 self.run_main(evaluate, "--bench", "jsonl", "--data", str(self.d / "dev.jsonl"), "--search", "deepseek", "--cache",
-                              str(self.d / "cache"), "--judge", "deepseek", "--device", "cpu", "--out", str(self.d / out),
+                              str(self.d / "cache"), "--judge", "deepseek", "--device", "cpu", "--out", str(self.d / out), "--numbered-web-v2",
                               "--planner-model", str(self.d / "swarm"), "--worker-model", str(self.d / "base"),
                               "--aggregator-model", str(self.d / "base"))
         first, second = (json.loads((self.d / out / "result.json").read_text()) for out in ("web", "again"))
@@ -353,7 +353,7 @@ class TrainTest(unittest.TestCase):
         def pushed(policy, h):
             logits = real(policy, h)
             push = torch.zeros(logits.shape[-1])
-            for word, by in ((TAGS[0], 8.0), (TAGS[1], 7.0), (TAGS[2], 7.0), ("1.", 4.0), ("<|im_end|>", 6.0)):
+            for word, by in ((TAGS[0], 12.0), (TAGS[1], 11.0), (TAGS[2], 11.0), ("\n", 5.0), ("2", 5.0), ("<|im_end|>", 6.0)):
                 push[policy.encode(word)[0]] = by
             return logits + push
 
@@ -363,7 +363,7 @@ class TrainTest(unittest.TestCase):
             return samples, info
         with patch.object(Policy, "_sampling_logits", pushed), patch.object(credit, "assign_credit", watched):
             out = self.train("real", "--planner-model", str(self.d / "swarm"), "--set", "worker_tool_calls=9", "--set", "max_new_report=8",
-                             "--set", "max_shown_tokens=60", "--set", "max_seq_tokens=1000", "--set", "gen_tokens=3000",
+                             "--set", "max_shown_tokens=60", "--set", "max_seq_tokens=2000", "--set", "gen_tokens=9000",
                              "--set", "top_k=12", updates=2, real=True)
             for worker, samples in seen[-1:]:           # what was sampled can be sampled again, reply by reply
                 for s in samples[:6]:
@@ -371,14 +371,17 @@ class TrainTest(unittest.TestCase):
                         logp = worker._score([(s.ids[:a], s.ids[a:e])], worker._sampling_logprobs)[0]
                         self.assertGreater(logp, -1e3)
         for row in self.log("real"):
-            c, w = row["credit"], row["update_info"]["worker"]
+            c, w, plans = row["credit"], row["update_info"]["worker"], row["update_info"]["planner"]
             self.assertEqual(c["steps"]["max"], 10)
             self.assertGreater(c["forced"]["calls"], 0)
-            self.assertLessEqual(c["tokens"]["max"], 1000)
+            self.assertLessEqual(c["tokens"]["max"], 2000)
             self.assertEqual((w["skipped"], w["sequences"]), (0, 2 * row["workers_run"]))
             self.assertEqual(w["policy_steps"], c["worker_samples"])
             self.assertEqual(w["value_rows"], c["value_samples"])
             self.assertLess(w["support_added"], 0.02 * w["policy_tokens"])        # the tokens are where the update looks for them
+            self.assertLess(plans["support_added"], 0.02 * plans["policy_tokens"])
+            self.assertGreater(c["reviews"]["asked"], 0)
+            self.assertEqual(c["malformed"], 0)
             self.assertTrue(abs(w["approx_kl"]) < 1.0)
         self.assertIn("steps on average", out)
 

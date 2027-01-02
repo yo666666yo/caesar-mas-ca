@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -56,6 +57,7 @@ def crew(n: int, *args) -> str:
 
 
 def samples(role, seed=0):
+    from rolemas.plan_format import Form
     from rolemas.sequences import Read, Sample
 
     g = torch.Generator().manual_seed(seed)
@@ -65,6 +67,11 @@ def samples(role, seed=0):
         ids = draw(12 + 3 * i)
         reads = [] if role == "planner" else [Read(5, draw(3), 0.3), Read(9, draw(2), -0.5)]
         out.append(Sample(role, ids, [(3, 6, 1.0 - 0.4 * i), (8, 11, -0.7)], reads))
+    if role == "planner":                                       # plans, with the format they were written in
+        tok = TT.tokenizer()
+        for i, text in enumerate(("1. find birth year of nolan\n2. search films by varda", "MORE\n1. search films by nolan", "DONE")):
+            ids, plan = draw(9), tok.encode(text) + [tok.eos_token_id]
+            out.append(Sample(role, ids + plan, [(9, 9 + len(plan), 0.5 - i)], forms={9: Form(i > 0, 4, 99, i > 0)}))
     return out
 
 
@@ -75,6 +82,7 @@ HOW = dict(epochs=2, value_coef=0.5, max_grad_norm=0.2)
 def job(d, what):
     """One process of a crew."""
     from rolemas.crew import Crew, Member
+    from rolemas.plan_format import Form
     from rolemas.policy import Policy
     from rolemas.sequences import Conversation
 
@@ -97,6 +105,11 @@ def job(d, what):
         after = p.logprob(["nolan was born", "films by varda", "in 1970"], ["1970", "in 1928", "films"], [0, 1, 0])
         found = [before, after, p.read(samples("worker")), [x.ids for x in chats], [list(x.replies) for x in chats], stats]
         c.check_same(found)
+        forms = [Form(False, 4, 20), Form(True, 2, 20), Form(True, 4, 20, True)] * 2           # plans that are drawn: every process knows all
+        plans = [Conversation(p.encode("find birth"), form=form) for form in forms]
+        p.converse(plans, lambda done: [None] * len(done), 20)
+        c.check_same([[x.ids, x.replies, [r.end for r in x.replies]] for x in plans])
+        assert all(re.match("1\\.|DONE$|MORE\n1\\.", x.replies[0]) for x in plans), [x.replies for x in plans]
         if c.first:
             (d / (role + ".json")).write_text(json.dumps(found))
     c.dist.destroy_process_group()
@@ -205,7 +218,7 @@ class CrewTest(unittest.TestCase):
         for out, runs in (("alone", [[]]), ("shared", [["--share"], ["--share"], ["--collect"]])):
             for more in runs:
                 TT.TrainTest.run_main(self, evaluate, "--bench", "jsonl", "--data", str(self.d / "train.jsonl"), "--search", "corpus",
-                                      "--index", TT.TrainTest.address, "--judge", "none", "--device", "cpu", "--batch", "1",
+                                      "--index", TT.TrainTest.address, "--judge", "none", "--device", "cpu", "--batch", "1", "--numbered-web-v2",
                                       "--out", str(self.d / out), "--planner-model", str(self.d / "many" / "final_model" / "planner"),
                                       "--worker-model", str(self.d / "many" / "final_model" / "worker"),
                                       "--aggregator-model", str(self.d / "base"), *more)

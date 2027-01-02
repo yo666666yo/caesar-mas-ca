@@ -2,7 +2,8 @@
 # End-to-end check on the real models and the real search engine, offline (no API key needed). Optional; the main experiment does not
 # need it. It trains as scripts/run_train.sh does, on the same GPUs, but two small updates only, with a state save in between: a few
 # rounds of generation, the credit forward passes, the clipped updates. Then three small evaluations of the result (plan, control without
-# decomposition, pruning by the expected score of a report) on four of the questions that are not trained on, with the string rule.
+# decomposition, pruning by the expected score of a report) on four of the questions that are not trained on, with the string rule. All of
+# it in the v2 protocol.
 #   SWARM=... MODEL=... TRAIN=... INDEX=... EMBEDDER=... bash scripts/smoke.sh [<gpus>]          EXTRA: more settings
 # DEVICE=cpu runs the same steps without a GPU (only sensible with tiny models and a tiny index).
 set -eu
@@ -26,19 +27,14 @@ assert len(rows) == 2, len(rows)
 for r in rows:
     assert sorted(r["update_info"]) == ["planner", "worker"], r["update_info"]
     assert not any("failed" in u for u in r["update_info"].values()), r["update_info"]
-credits = [r["credit"] for r in rows]
-ended = sum(sum(c["ended"].values()) for c in credits)
-malformed = sum(c["malformed"] for c in credits) / ended
-if malformed > 0.3:
-    print("NOTE: {:.0%} of the trajectories ended with a reply that is neither DONE nor numbered lines.".format(malformed))
-    print("      Please report this number and a few replies from samples.jsonl.")
-c = credits[-1]
-print("train ok: score {:.3f} (after the first round {:.3f}), {:.1f} rounds, beta {:.2f}, reports {}, {:.0f} s/update, {} GB".format(
-    c["score_mean"], c["first_score_mean"], c["rounds"]["mean"], c["beta"], c["status"], rows[-1]["sec_total"], rows[-1]["max_mem_gb"]))
+c = rows[-1]["credit"]
+print("train ok: score {:.3f} (after the first round {:.3f}), {:.1f} rounds, {} reviews, beta {:.2f}, reports {}, {:.0f} s/update, {} GB".format(
+    c["score_mean"], c["first_score_mean"], c["rounds"]["mean"], c["reviews"]["asked"], c["beta"], c["status"], rows[-1]["sec_total"],
+    rows[-1]["max_mem_gb"]))
 PYEOF
 engine_start "$RUNS/search_smoke.log"
 TWO=$(echo "$GPUS" | cut -d, -f1-2); place "$TWO"          # the first GPUs: the search engine is on the others if there are enough
-EVAL="--device $DEVICE $PLACE --planner-base $SWARM --bench jsonl --data $TRAIN/monitor.jsonl $ENGINE_FLAGS --judge none --limit 4 $EXTRA --set rounds=4"
+EVAL="--numbered-web-v2 --device $DEVICE $PLACE --planner-base $SWARM --bench jsonl --data $TRAIN/monitor.jsonl $ENGINE_FLAGS --judge none --limit 4 $EXTRA --set rounds=4"
 TEAM="--planner-model $OUT/final_model/planner --worker-model $OUT/final_model/worker --aggregator-model $MODEL"
 for name in plan control prune; do
   more=""

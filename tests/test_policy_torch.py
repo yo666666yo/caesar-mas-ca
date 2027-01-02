@@ -13,10 +13,12 @@ import json
 import math
 import os
 import random
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from rolemas.plan_format import Form
 from rolemas.sequences import Conversation, Read, Sample
 
 try:
@@ -520,6 +522,158 @@ class PolicyTest(unittest.TestCase):
     def test_readout_tokens_must_be_single_tokens(self):
         with self.assertRaises(ValueError):
             self.policy(trainable=False, readout_plus="nolan villeneuve")
+
+
+@unittest.skipUnless(HAVE_TORCH, "torch / transformers / tokenizers not installed")
+class PlanTest(unittest.TestCase):
+    """Plans in the format of the v2 protocol are trained with the probabilities with which they were drawn."""
+
+    @classmethod
+    def setUpClass(cls):
+        from tests import tiny
+
+        cls.tmp = tempfile.TemporaryDirectory()
+        tok = tiny.tokenizer(["find the birth year of nolan. how many films by varda? 1. 2. 3. 4. search again\n"] * 9)
+        tiny.save_model(cls.tmp.name, tok, initializer_range=0.2)
+        cls.words = {i: w for w, i in tok.get_vocab().items()}
+        cls.text = {w for w in cls.words.values() if re.fullmatch(r"[^<>čĉĊ]*Ċ*", w) and w != "DONE"}       # and what of it can begin a line
+        cls.begin = {w for w in cls.text if re.match("Ġ*[A-Za-z0-9]", w) and "Ċ" not in w}
+        cls.push = torch.zeros(len(tok) + 9)                    # these tiny models would hardly ever write a second line
+        for w, by in (("Ċ", 6.0), ("<|im_end|>", 3.0), ("2", 4.0), ("3", 4.0), ("4", 4.0)):
+            cls.push[tok.get_vocab()[w]] = by
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def policy(self, **kw):
+        from rolemas.policy import Policy
+
+        p = Policy(self.tmp.name, **dict(dict(lr=1e-2, device="cpu", grad_ckpt=False, top_k=5, temperature=0.7), **kw))
+        real = p._sampling_logits
+        p._sampling_logits = lambda h: real(h) + self.push
+        return p
+
+    def possible(self, p, reply, form):
+        """The tokens that the format leaves after the tokens `reply`: the rules once more, in terms of the words of the vocabulary."""
+        words, left, end = [self.words[t] for t in reply], form.tokens - len(reply), {"<|im_end|>"}
+        later = form.later
+        if form.review and words[:1] != ["DONE"]:
+            if len(words) < 2:
+                return {"Ċ"} if words else {"DONE", "MORE"}
+            self.assertEqual(words[:2], ["MORE", "Ċ"])
+            words, later = words[2:], False
+        if not words:
+            return {"1", "DONE"} if later else {"1"}
+        if words == ["DONE"]:
+            return end
+        line = words[max([0] + [i + 1 for i, w in enumerate(words) if w.endswith("Ċ")]):]
+        finished = sum(w.endswith("Ċ") for w in words)
+        if not line:
+            return end | ({str(finished + 1)} if finished < form.lines and left >= 10 else set())
+        if len(line) == 1:
+            return {"."}
+        if len(line) == 2:
+            return self.begin
+        said = {line[i + 4] for i in range(len(line) - 4) if line[i:i + 4] == line[-4:]}
+        return self.text - said - {"Ċ"} if len(line) < 5 else (self.text | end) - said
+
+    def reference(self, p, ids, start, form):
+        """log-probabilities of the token after ids, of which ids[start:] belongs to the reply, by a pass over the whole text."""
+        logits = p.model(torch.tensor([ids])).logits[0, -1] / p.temperature + self.push
+        left = self.possible(p, ids[start:], form)
+        logits = torch.where(torch.tensor([self.words.get(i) in left for i in range(len(logits))]), logits, torch.tensor(float("-inf")))
+        if p.top_k and len(left) > p.top_k:
+            logits = torch.where(logits < torch.sort(logits, descending=True).values[p.top_k - 1], torch.tensor(float("-inf")), logits)
+        return torch.log_softmax(logits, -1)
+
+    def write(self, p, forms, n=1, seed=0):
+        torch.manual_seed(seed)
+        chats = [Conversation(p.encode(p.chat([{"role": "user", "content": "how many films by varda?" + " again" * (i % 3)}])), form=form)
+                 for i in range(n) for form in forms]
+        p.converse(chats, lambda done: [None] * len(done), forms[0].tokens)
+        return chats
+
+    def test_what_is_drawn(self):
+        p, form, n = self.policy(trainable=False), Form(True, 4, 3), 3000
+        chats = self.write(p, [form], n=3 * n)[::3]             # all of them after the same prompt
+        start = chats[0].replies[0].start
+        first = self.reference(p, chats[0].ids[:start], start, form).exp()
+        drawn = torch.bincount(torch.tensor([c.ids[start] for c in chats]), minlength=len(first)).double() / n
+        self.assertEqual(int((first > 0).sum()), 2)             # the first line or DONE
+        self.assertLess(float((drawn - first).abs().max()), 3 / math.sqrt(n))
+        plans = [c for c in chats if c.replies[0].startswith("1.")]
+        self.assertTrue(all(c.replies[0] == "DONE" for c in chats if c not in plans))
+        third = self.reference(p, plans[0].ids[:start + 2], start, form).exp()
+        drawn = torch.bincount(torch.tensor([c.ids[start + 2] for c in plans]), minlength=len(third)).double() / len(plans)
+        self.assertEqual(int((third > 0).sum()), 5)             # the best five among the words that can begin a line
+        self.assertLess(float((drawn - third).abs().max()), 3 / math.sqrt(len(plans)))
+
+    FORMS = [Form(False, 4, 60), Form(True, 2, 60), Form(True, 4, 60, True)]
+
+    def test_the_update_finds_the_probabilities_again(self):
+        for kw in (dict(), dict(top_k=0), dict(top_k=3, grad_ckpt=True, train_tokens=90)):
+            p = self.policy(**kw)
+            chats = self.write(p, self.FORMS, n=3, seed=1)
+            self.assertEqual({str(c.replies[0]).split("\n")[0][:4] for c in chats} & {"MORE", "DONE"}, {"MORE", "DONE"})
+            self.assertTrue(any("\n3." in c.replies[0] for c in chats))
+            samples, loss, want = [], 0.0, {}                   # want: the tokens of a reply -> their probabilities, in each conversation
+            for i, c in enumerate(chats):
+                r, a = c.replies[0], 1.0 - 0.3 * i
+                lp = torch.stack([self.reference(p, c.ids[:t], r.start, c.form)[c.ids[t]] for t in range(r.start, r.end)])
+                want.setdefault(tuple(c.ids[r.start:]), []).append(lp.detach())
+                loss = loss - a * lp.mean() / len(chats)
+                samples.append(Sample("planner", c.ids, [(r.start, r.end, a)], forms={r.start: c.form}))
+            self.assertEqual(float(want[tuple(chats[0].ids[chats[0].replies[0].start:])][0][:2].abs().max()), 0.0)      # "1" and "." are given
+            expected = torch.autograd.grad(loss, p.params, allow_unused=True)
+            got, seen, real = [], [], p._reply_logprobs
+
+            def watched(h, targets, *args):
+                out = real(h, targets, *args)
+                seen.append((targets.tolist(), out[0].detach()))
+                return out
+            p._step = lambda _: got.extend(None if q.grad is None else q.grad.clone() for q in p.params) or 0.0
+            p._reply_logprobs = watched
+            stats = p.update(samples, epochs=1)
+            self.assertEqual((stats["support_added"], stats["policy_steps"]), (0, len(chats)))
+            for targets, values in seen:                        # replies one after the other, as many as went through the model together
+                while targets:
+                    n = next(n for n in range(1, len(targets) + 1) if tuple(targets[:n]) in want)
+                    self.assertLess(min(float((values[:n] - lp).abs().max()) for lp in want[tuple(targets[:n])]), 2e-4)
+                    targets, values = targets[n:], values[n:]
+            for e, g in zip(expected, got):
+                if e is not None:
+                    self.assertTrue(torch.allclose(e, g, atol=5e-5), float((e - g).abs().max()))
+
+    def test_a_second_step_keeps_the_sets(self):
+        p = self.policy(lr=0.05)
+        chats = self.write(p, self.FORMS, n=3)
+        samples = [Sample("planner", c.ids, [(c.replies[0].start, c.replies[0].end, (-1.0) ** i)], forms={c.replies[0].start: c.form})
+                   for i, c in enumerate(chats)]
+        sets, real = [], p._support_logprobs
+
+        def watched(logits, targets, support):
+            values = real(logits, targets, support)
+            sets.append([x.clone() for x in support])
+            self.assertTrue(bool(torch.isfinite(values).all()))
+            return values
+        p._support_logprobs = watched
+        stats = p.update(samples, epochs=3)
+        for later in sets[1:]:
+            self.assertTrue(all(torch.equal(a, b) for a, b in zip(sets[0], later)))
+        self.assertEqual(stats["support_added"], 0)
+        self.assertGreater(stats["clip_frac"], 0)
+        self.assertTrue(all(math.isfinite(stats[k]) for k in ("loss_pi", "grad_norm", "approx_kl")))
+
+    def test_a_reply_that_breaks_its_format_is_an_error(self):
+        p = self.policy()
+        c, = self.write(p, [Form(False, 4, 60)])
+        start = c.replies[0].start
+        for form in (Form(True, 4, 60, True), Form(False, 4, 5)):           # written under another form
+            if form.tokens == 5:
+                c.ids[start + 1] = p.encode("2")[0]
+            with self.assertRaisesRegex(RuntimeError, "its format excludes"):
+                p.update([Sample("planner", c.ids, [(start, len(c.ids), 1.0)], forms={start: form})])
 
 
 if __name__ == "__main__":

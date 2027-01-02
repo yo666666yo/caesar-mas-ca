@@ -59,7 +59,7 @@ def load_bench(args):
     return D.load_jsonl(args.data)
 
 
-def prune(rollouts, t, worker, cfg, source, threshold):
+def prune(rollouts, t, worker, cfg, source, threshold, numbered=False):
     """Drop a line of round t before execution when the reading of T.alone_read is below the threshold: what the team score is
     expected to be from the report of this line alone. The reading sees the question and the line, and needs no search. (The
     readings of the Worker credit do not fit here: they count in what later rounds add.) The best line of a plan is always kept."""
@@ -67,7 +67,7 @@ def prune(rollouts, t, worker, cfg, source, threshold):
     for r in rollouts:
         for k, b in enumerate(r.rounds[t].blocks):
             jobs.append(b)
-            samples.append(T.start_sample(r, t, k, worker, cfg, source))
+            samples.append(T.start_sample(r, t, k, worker, cfg, source, numbered))
     for b, values in zip(jobs, worker.read(samples)):
         b.expected = values[0]
     for r in rollouts:
@@ -99,7 +99,7 @@ def run(rows, n_per_question, greedy, team, tools, cfg, source, args, seed, part
             for r in rollouts:
                 T.control_round(r.rounds[t])
         if cfg.prune_threshold is not None:
-            prune(rollouts, t, team.worker.model, cfg, source, cfg.prune_threshold)
+            prune(rollouts, t, team.worker.model, cfg, source, cfg.prune_threshold, args.numbered_web_v2)
 
     starts = [T.Rollout(r["qid"], r["question"], r["answer"]) for r in rows for _ in range(n_per_question)]
     rollouts = []
@@ -239,7 +239,7 @@ def main():
     tools, source = build_tools(args.search, args.index, args.cache, args.max_requests, args.numbered_web_v2)
     if args.numbered_web_v2 and (args.samples or args.planner_thinking or args.planner_max_new or
                                 not getattr(tools, 'numbered_web', False)):
-        raise SystemExit("--numbered-web-v2 works with --search deepseek only, and not with --samples, --planner-thinking, --planner-max-new")
+        raise SystemExit("--numbered-web-v2 does not work with --search tavily, --samples, --planner-thinking and --planner-max-new")
     leak_filter = tools.leaks.version if hasattr(tools, "leaks") else ""       # which pages no team gets to see (leaks.py)
     judge = None
     if args.judge == "deepseek" and not args.share:

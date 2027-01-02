@@ -19,6 +19,7 @@ from typing import Callable, List, Sequence
 
 import torch
 
+from .plan_format import choose
 from .sequences import Conversation, Reply
 
 READ = 2048             # new tokens per forward pass
@@ -192,11 +193,10 @@ def converse(model, chats: List[Conversation], act: Callable, max_new: int, gree
             hidden = cache.read(model.body, [fresh[i] for i in rows], model.tok.pad_token_id)
             writing = [True] * len(rows)
             while True:
-                if greedy and hasattr(chats[rows[0]], "plan_spec"):
-                    from .plan_format import choose
-                    tokens, values = choose(model, hidden, chats, rows, begun, max_new, audit=True)
+                if chats[rows[0]].form is not None:             # a Planner in the v2 protocol
+                    tokens, values = choose(model, hidden, chats, rows, begun, max_new, greedy)
                 else:
-                    tokens = model.next_tokens(hidden, greedy)
+                    tokens = model.draw(model._sampling_logits(hidden), greedy)
                     values = tokens.tolist()
                 for b, t in enumerate(values):
                     if writing[b]:

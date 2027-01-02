@@ -41,6 +41,7 @@ from torch.utils.checkpoint import checkpoint
 from . import decoding
 from .experts import stack_experts
 from .lora import add_lora
+from .plan_format import PlanFormat
 from .policy_batches import budget_batches
 from .shards import Shards, skeleton
 from .sequences import Conversation, Sample, Template
@@ -194,6 +195,7 @@ class Policy:
             self.opt = torch.optim.AdamW(self.master, lr=lr, weight_decay=weight_decay, foreach=True)
         else:
             self.model.eval()
+        self._plan_format: Optional[PlanFormat] = None
         self.turns: Optional[Turns] = None
         self.changed = False                            # weights that were trained since they arrived on the GPU
 
@@ -297,18 +299,10 @@ class Policy:
         with decoding.with_cached_attention(self.model):
             self.gen_tokens = decoding.converse(self, list(chats), act, max_new, greedy, self.gen_tokens)
 
-    def next_tokens(self, hidden, greedy: bool):
-        logits = self._sampling_logits(hidden)
-        if greedy:
-            return logits.argmax(-1)
-        keep = self._top_k_mask(logits)
-        if keep is not None:
-            logits = logits.masked_fill(~keep, float("-inf"))
-        return torch.multinomial(torch.softmax(logits, -1), 1)[:, 0]
-
     # ---- the sampling distribution --------------------------------------------------------------------------------
     # converse(), update() and sample_logprob() all use this one definition: reserved readout tokens removed, logits
-    # divided by the temperature, then everything below the k-th largest logit removed (ties with it are kept).
+    # divided by the temperature, for a reply with a form also the tokens that its format excludes removed (plan_format.py), then
+    # everything below the k-th largest logit removed (ties with it are kept).
     def _sampling_logits(self, h):
         logits = self.head(h).float()
         if self.temperature != 1.0:
@@ -320,15 +314,37 @@ class Policy:
         """True for the tokens that can be sampled; None when there is no truncation."""
         if not self.top_k or self.top_k >= logits.shape[-1]:
             return None
-        return logits >= torch.topk(logits, self.top_k, dim=-1).values[:, -1:]
+        return (logits >= torch.topk(logits, self.top_k, dim=-1).values[:, -1:]) & (logits > float("-inf"))
 
-    def _support(self, logits, targets):
-        """The sampleable tokens of every row as a padded index matrix: ((index, valid), targets added by hand).
+    def draw(self, logits, greedy: bool):
+        """The next token of every row."""
+        if greedy:
+            return logits.argmax(-1)
+        keep = self._top_k_mask(logits)
+        if keep is not None:
+            logits = logits.masked_fill(~keep, float("-inf"))
+        return torch.multinomial(torch.softmax(logits, -1), 1)[:, 0]
+
+    def plan_format(self, size: int) -> PlanFormat:
+        if self._plan_format is None:
+            self._plan_format = PlanFormat(self, size)
+        return self._plan_format
+
+    def _support(self, logits, targets, made=None):
+        """The sampleable tokens of every row as a padded index matrix: ((index, valid), targets added by hand). made: how the targets
+        came about, per row the tokens of the reply before it and the form of the reply, or None (plan_format.restrict).
         A sampled token can fall just outside the set when it is recomputed, because padding and the KV cache change
-        bf16 logits slightly; it was sampled, so it belongs to the set."""
+        bf16 logits slightly; it was sampled, so it belongs to the set. The format excludes the same tokens every time."""
+        formed = made is not None and any(m is not None for m in made)
+        if formed:
+            logits = self.plan_format(logits.shape[-1]).restrict(logits, made)
+            if bool(torch.isinf(logits.gather(1, targets[:, None])).any()):
+                raise RuntimeError("a reply of the Planner holds a token that its format excludes")
         keep = self._top_k_mask(logits)
         if keep is None:
-            return None, 0
+            if not formed:
+                return None, 0
+            keep = logits > float("-inf")
         added = int((~keep.gather(1, targets[:, None])).sum())
         keep.scatter_(1, targets[:, None], True)
         counts = keep.sum(1)
@@ -348,17 +364,17 @@ class Policy:
             logits = logits.gather(1, index).masked_fill(~valid, float("-inf"))
         return chosen - torch.logsumexp(logits, dim=-1)
 
-    def _reply_logprobs(self, h, targets, supports=None):
+    def _reply_logprobs(self, h, targets, supports=None, made=None):
         """Log-probabilities of reply tokens under the sampling distribution, with their gradient -> (values, supports, targets added
-        by hand). supports: the top-k sets, one entry per PIECE tokens; None: take them from these logits. The logits of a piece are
-        computed again in the backward pass instead of being kept."""
+        by hand). supports: the sets the tokens were drawn from, one entry per PIECE tokens; None: take them from these logits, and from
+        `made` (_support). The logits of a piece are computed again in the backward pass instead of being kept."""
         spans = [slice(a, a + PIECE) for a in range(0, len(targets), PIECE)]
         added = 0
         if supports is None:
             supports = []
             with torch.no_grad():
                 for s in spans:
-                    support, n = self._support(self._sampling_logits(h[s]), targets[s])
+                    support, n = self._support(self._sampling_logits(h[s]), targets[s], made and made[s])
                     supports.append(None if support is None else tuple(x.cpu() for x in support))
                     added += n
 
@@ -502,10 +518,10 @@ class Policy:
         Every token of a reply shares its advantage A, and a reply counts once whatever its length. The sampled tokens are
         trained on as they are: the end token is among them only if it was sampled, so a reply cut at the length limit gets no
         stop. r is the ratio of the current to the pre-update token probability, both under the distribution that converse()
-        samples from (temperature, top-k, reserved tokens removed). `epochs` optimiser steps are taken on the batch; in the
-        first one r = 1, so the old log-probabilities are simply recorded there, together with the top-k set of every position.
-        Later steps keep that set: it is where the tokens were drawn from, and a set that moves with the parameters would give
-        ratios of exactly 0 without a gradient.
+        samples from (temperature, top-k, reserved tokens removed, and for the Planner the format of its plans). `epochs` optimiser
+        steps are taken on the batch; in the first one r = 1, so the old log-probabilities are simply recorded there, together with
+        the set of tokens that could be drawn at every position. Later steps keep that set: it is where the tokens were drawn from, and
+        a set that moves with the parameters would give ratios of exactly 0 without a gradient.
         """
         assert self.trainable, "this Policy was loaded for inference only"
         with self.shards.updating() if self.shards else nullcontext():
@@ -518,7 +534,7 @@ class Policy:
             if len(s.ids) > max_seq_tokens:         # does not happen to Workers, who hand in their report before
                 skipped += 1
             elif replies or s.reads:
-                kept.append(Sample(s.role, s.ids, replies, s.reads))
+                kept.append(Sample(s.role, s.ids, replies, s.reads, s.forms))
         count_pi, count_v = sum(len(s.replies) for s in kept), sum(len(s.reads) for s in kept)
         n_pi, n_v = max(1, sum(len(s.replies) for s in samples)), max(1, count_v)       # a credit of exactly 0 (DONE) counts, too
         n_tokens = [sum(e - a for a, e, _ in s.replies) for s in kept]
@@ -529,7 +545,7 @@ class Policy:
             batches = [batches[j] for j in dealt[self.crew.rank]]
             batches += [[]] * (max(len(d) for d in dealt.values()) - len(batches))
         old: Dict[int, torch.Tensor] = {}           # per micro-batch: log-probabilities before the update
-        supports: Dict[int, List] = {}              # per micro-batch: the top-k sets the tokens were drawn from
+        supports: Dict[int, List] = {}              # per micro-batch: the sets the tokens were drawn from
         support_added = 0
         stats = {"loss_pi": 0.0, "loss_v": 0.0, "grad_norm": 0.0, "clip_frac": 0.0, "approx_kl": 0.0}
         self.model.train()
@@ -545,13 +561,16 @@ class Policy:
                 # an empty batch: a pass that only keeps in step with the other processes
                 ids, mask, position, columns = self._pack([kept[i] for i in chunk] or [Sample("", [self.tok.pad_token_id])])
                 hidden = self._hidden(ids, mask, position)
-                rows, cols, targets, adv, inv_len, vrows, vcols, vtargets = [], [], [], [], [], [], [], []
+                rows, cols, targets, made, adv, inv_len, vrows, vcols, vtargets = [], [], [], [], [], [], [], [], []
                 for b, i in enumerate(chunk):
                     s = kept[i]
                     for start, end, a in s.replies:     # the hidden state before a token predicts it
                         rows += [b] * (end - start)
                         cols += range(start - 1, end - 1)
                         targets += s.ids[start:end]
+                        if j not in supports:
+                            form = s.forms.get(start)
+                            made += [form and (s.ids[start:t], form) for t in range(start, end)]
                         adv += [a] * (end - start)
                         inv_len += [1.0 / (end - start)] * (end - start)
                     vrows += [b] * len(s.reads)
@@ -560,7 +579,7 @@ class Policy:
                 loss = hidden.new_zeros((), dtype=torch.float32)
                 if rows:
                     h = hidden[torch.tensor(rows, device=self.device), torch.tensor(cols, device=self.device)]
-                    logp, supports[j], added = self._reply_logprobs(h, torch.tensor(targets, device=self.device), supports.get(j))
+                    logp, supports[j], added = self._reply_logprobs(h, torch.tensor(targets, device=self.device), supports.get(j), made)
                     support_added += added
                     if epoch == 0:
                         old[j] = logp.detach().cpu()

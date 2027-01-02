@@ -7,8 +7,11 @@ and all the readings along the way, is a single sequence for the model.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Sequence, Tuple
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Tuple
+
+if TYPE_CHECKING:
+    from .plan_format import Form
 
 
 class Reply(str):
@@ -39,9 +42,12 @@ class Reply(str):
 class Conversation:
     ids: List[int]
     replies: List[Reply] = field(default_factory=list)
+    form: "Optional[Form]" = None       # what the next reply of a Planner has to look like (plan_format.py); None: anything
+    review: bool = False                # a Planner whose team does not get on decides here whether to go on (team.py)
+    probe: Optional[Dict] = None        # of an evaluation: what the format did to the next reply (plan_format.new_probe)
 
     def fork(self) -> "Conversation":
-        return Conversation(list(self.ids), list(self.replies))
+        return replace(self, ids=list(self.ids), replies=list(self.replies))
 
 
 class Template:
@@ -90,11 +96,13 @@ class Sample:
     """One sequence. The model runs through it once, whatever the number of replies and readings.
 
     replies   (start, end, advantage): ids[start:end] were sampled by the model and share one advantage
+    forms     start of a reply -> the format it was written in; a reply that is not listed could be anything
     """
     role: str                                                           # whose model: planner | worker
     ids: List[int]
     replies: List[Tuple[int, int, float]] = field(default_factory=list)
     reads: List[Read] = field(default_factory=list)
+    forms: "Dict[int, Form]" = field(default_factory=dict)
 
     @property
     def size(self) -> int:

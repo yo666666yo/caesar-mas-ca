@@ -5,9 +5,15 @@ probability of the reference answer, given any set of reports) and `worker.read`
 is generated, no search is re-run and no judge model is called.
 
     groups[p][i]   what came of root i of question p (team.run_team): one trajectory, or two that share the rounds before the split
-    assign_credit  -> Samples (sequences.py): for the Planner one per trajectory with its whole conversation and the advantage
-                      of every reply; for every Worker one with its whole conversation, which holds the advantage of each step
+    assign_credit  -> Samples (sequences.py): for the Planner one per conversation with the advantage of every reply that was
+                      written in it; for every Worker one with its whole conversation, which holds the advantage of each step
                       and the target of the readings before each step, and a short one for the reading after the hand-off
+
+Reviews (the v2 protocol, team.py) change nothing in the credit. A review is another way of showing the Planner the state it is in,
+so its reply is the decision of that round like any other: DONE is worth what stopping is worth, and MORE with its plan what the plan
+and the rounds after it add. Only the place of the reply is different. It is trained where it was written, after the prompt that the
+Planner had seen, and in the format it had to have; the prompt of a conversation that is opened again after a review holds earlier plans,
+but they are not trained there.
 
 Weights. The two halves of a split root count half each, for both roles, and what they share counts once: a root then weighs
 the same whether it was split or not, and the Planner's credits add up to the gradient of the expected return (planner_ca.py).
@@ -275,11 +281,14 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
                     c.value = mean(team_credit[id(r)] for r in shared)
                 credits.append((family[c.path], c))
     adv, planner_scale = advantages([c.value for _, c in credits], [c.weight for _, c in credits])
-    written = {id(r): Sample("planner", r.chat.ids) for r in rollouts}
+    written: Dict[int, Sample] = {}
     for (r, c), a in zip(credits, adv):
-        reply = r.chat.replies[c.decision]
-        written[id(r)].replies.append((reply.start, reply.end, a))
-    samples += [s for s in written.values() if s.replies]
+        chat, reply, form = r.decided[c.decision]
+        sample = written.setdefault(id(chat), Sample("planner", chat.ids))
+        sample.replies.append((reply.start, reply.end, a))
+        if form:
+            sample.forms[reply.start] = form
+    samples += written.values()
 
     # ---- 6. history for the next update (never used for the current one) ---------------------------------------
     if measured:
@@ -293,6 +302,8 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
     firsts = [family[0].rounds[0] for family in families]
     later = {id(rd): rd for r in rollouts for rd in r.rounds[1:]}.values()
     decided = [c for _, c in credits if c.decision > 0]
+    replies = {id(reply): (reply, form) for r in rollouts for _, reply, form in r.decided}.values()
+    reviews = [reply for reply, form in replies if form and form.review]
     info.update({
         "score_mean": mean(r.scores[-1] for r in rollouts), "first_score_mean": mean(r.scores[0] for r in rollouts),
         "return_mean": mean(gamma ** (len(r.rounds) - 1) * r.scores[-1] for r in rollouts),
@@ -302,7 +313,8 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
         "lines_mean": [mean(len(rd.lines) for rd in rds) for rds in (firsts, later) if rds],
         "uses": mean(bool(used) for rd in later for used in rd.uses), "invalid_uses": sum(rd.meta["invalid_uses"] for rd in later),
         "beta_fit": beta_fit, "beta": beta, "gae_lambda": lam, "terminal_weight": w,
-        "plans_cut": sum(not reply.stopped for reply in {id(x): x for r in rollouts for x in r.chat.replies}.values()),
+        "plans_cut": sum(not reply.stopped for reply, _ in replies),
+        "reviews": {"asked": len(reviews), "done": sum(reply.strip() == "DONE" for reply in reviews)},
         "worker_steps_cut": sum(not s.completion.stopped for b in blocks for s in b.steps),
         "status": {s: sum(b.status == s for b in blocks) for s in (E.VERIFIED, E.FABRICATED, E.UNSUPPORTED, E.EMPTY)},
         "contribution_mean": mean_contribution, **honesty(rollouts, done),
@@ -316,6 +328,6 @@ def assign_credit(groups: Groups, worker, aggregator, cfg, state: CreditState, u
         # how long the Workers really are: steps (the report included), tokens of the conversation, and how many were told to stop
         "steps": spread([len(ln.block.steps) for ln in done]), "tokens": spread([len(ln.block.chat.ids) for ln in done]),
         "forced": {why: sum(ln.block.forced == why for ln in done) for why in ("calls", "length")},
-        "planner_tokens": spread([len(r.chat.ids) for r in rollouts]),
+        "planner_tokens": spread([max(len(chat.ids) for chat, _, _ in r.decided) for r in rollouts]),       # its longest conversation
     })
     return samples, info

@@ -1,4 +1,5 @@
-"""The v2 protocol of the evaluation (--numbered-web-v2) with the search of DeepSeek, without network, keys or weights:
+"""The v2 protocol with the search of DeepSeek, without network, keys or weights, and what the Planner can write in it. How it is trained is
+tested in test_team_credit.py (the credit) and in test_policy_torch.py (the probabilities).
 
     python -m unittest tests.test_numbered_web -v
 """
@@ -21,6 +22,7 @@ from rolemas import evidence as E
 from rolemas import team as T
 from rolemas import tools as TL
 from rolemas.config import Config
+from rolemas.plan_format import Form
 from rolemas.runtime import build_tools
 
 from .test_evidence_data_judge import script
@@ -202,10 +204,12 @@ class PlannerTest(unittest.TestCase):
         self.assertIn("reviewing stalled research", seen[2])
         self.assertTrue(r.rounds[1].meta["repeated_tasks"])
 
-    def test_it_is_only_for_greedy_plans(self):
-        team = T.Team(T.Role(FakePlanner(), structured=True), T.Role(Worker()), T.Role(FakeAggregator()))
+    def test_a_planner_that_thinks_first_has_no_format(self):
+        planner = FakePlanner()
+        planner.enable_thinking = True
+        team = T.Team(T.Role(planner, structured=True), T.Role(Worker()), T.Role(FakeAggregator()))
         with tools(Service()) as web, self.assertRaises(ValueError):
-            T.run_team([T.Rollout("q", "Where?", "London")], team, web, Config(), "web", False)
+            T.run_team([T.Rollout("q", "Where?", "London")], team, web, Config(), "web", True)
 
 
 class Tokenizer:
@@ -243,7 +247,7 @@ class PlanFormatTest(unittest.TestCase):
         while len(ids) < limit and (not ids or ids[-1] != 0):
             logits = torch.rand(1, self.size, generator=g)
             logits[0, [self.tok.vocab[w] for w in wish]] += torch.arange(len(wish), 0, -1.0)
-            ids.append(int(self.fmt.select(logits, [ids], turn, lines, limit, [review])))
+            ids.append(int(self.fmt.restrict(logits, [(ids, Form(turn > 0, lines, limit, review))]).argmax(-1)))
         return self.tok.decode([i for i in ids if i])
 
     def test_first_plan(self):
@@ -260,6 +264,43 @@ class PlanFormatTest(unittest.TestCase):
     def test_review(self):
         self.assertEqual(self.write(["DONE", "MORE"], turn=2, review=True), "DONE")
         self.assertTrue(self.write(["MORE", "DONE"], turn=2, review=True).startswith("MORE\n1."))
+
+    def allowed(self, text, later=True, lines=4, tokens=60, review=False):
+        """The tokens that can follow after these, '|' between two tokens: all that are left, or how many if there are many."""
+        ids = [self.tok.vocab[w] for w in text.split("|") if w]
+        logits = self.fmt.restrict(torch.zeros(2, self.size), [None, (ids, Form(later, lines, tokens, review))])
+        self.assertEqual(float(logits[0].abs().max()), 0.0)     # a row without a form stays as it is
+        left = [i for i in range(self.size) if logits[1, i] == 0]
+        return {self.tok.text[i] for i in left} if len(left) < 9 else len(left)
+
+    def test_every_place_of_a_reply(self):
+        line = "1|.|Ġw1|Ġw2|Ġw3"
+        words = 5100 + 5                                        # the words and 1, 2, 3, 4 and MORE begin with a letter or a digit
+        self.assertEqual(self.allowed("", later=False), {"1"})
+        self.assertEqual(self.allowed(""), {"1", "DONE"})
+        self.assertEqual(self.allowed("DONE"), {"<end>"})
+        self.assertEqual(self.allowed("1"), {"."})
+        self.assertEqual(self.allowed("1|."), words)            # the text of a line begins with a word ...
+        for begun in ("1|.|Ġw1", "1|.|Ġw1|Ġw2"):                # ... and goes on for two more tokens, which can also be "."
+            self.assertEqual(self.allowed(begun), words + 1)
+        self.assertEqual(self.allowed(line), words + 1 + 3)     # then it can end: two kinds of newline, and the end of the reply
+        self.assertEqual(self.allowed(line + "|Ċ"), {"2", "<end>"})
+        self.assertEqual(self.allowed(line + "|.Ċ"), {"2", "<end>"})
+        self.assertEqual(self.allowed(line + "|Ċ", lines=1), {"<end>"})
+        self.assertEqual(self.allowed(line + "|Ċ", tokens=6 + 9), {"<end>"})            # no room for another line
+        self.assertEqual(self.allowed(line + "|Ċ", tokens=6 + 10), {"2", "<end>"})
+        self.assertEqual(self.allowed("", review=True), {"DONE", "MORE"})
+        self.assertEqual(self.allowed("DONE", review=True), {"<end>"})
+        self.assertEqual(self.allowed("MORE", review=True), {"\n"})
+        self.assertEqual(self.allowed("MORE|Ċ", review=True), {"1"})
+        self.assertEqual(self.allowed("MORE|Ċ|" + line + "|Ċ", review=True, tokens=8 + 9), {"<end>"})       # these two tokens count, too
+
+    def test_no_phrase_twice_in_a_line(self):
+        phrase = "Ġw1|Ġw2|Ġw3|Ġw4|Ġw5"
+        free = self.allowed("1|.|" + phrase)
+        again = self.allowed("1|.|" + phrase + "|" + phrase[:-4])
+        self.assertEqual(again, free - 1)                       # everything but w5
+        self.assertEqual(self.allowed("1|.|" + phrase + "|Ċ|2|.|" + phrase[:-4]), free)              # in another line it may come again
 
 
 class ResultsTest(unittest.TestCase):

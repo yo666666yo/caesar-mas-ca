@@ -1,11 +1,14 @@
 """Search tools for the Workers. All share one interface:
 
-    search(queries, k)   -> per query a list of {"docid", "title", "text"}
-    open(ids, words)     -> per id the text of that document / page, or None
+    search(queries, k)          -> per query a list of {"docid", "title", "text"}
+    open(ids, words)            -> per id the text of that document / page, or None
+    open_logged(ids, words)     -> per id the same and what is recorded about it, above all its "outcome": for the v2 protocol
+
+In the v2 protocol (team.py) the tools have numbered_web = True, and a Worker sees and opens hits by number.
 
 DeepSeekTools   the live web (GAIA, BrowseComp) through the Search and Fetch services of DeepSeek; same key as the judge
-NumberedDeepSeekTools   the same for the v2 protocol of the evaluation (--numbered-web-v2), with open_logged(ids, words) for open()
-TavilyTools     the same through Tavily (--search tavily); teams that are compared must use the same service
+NumberedDeepSeekTools   the same for the v2 protocol
+TavilyTools     the same through Tavily (--search tavily), only v1; teams that are compared must use the same service
 CorpusTools     the offline search engine of the training (rolemas/corpus.py): a fixed corpus of 15 million web documents
 StaticTools     a dictionary; for tests and dry runs
 
@@ -342,15 +345,26 @@ class TavilyTools(WebTools):
         return self._choose(found, arg[1], lambda r: (r.get("content") or "", ""))
 
 
-class CorpusTools:
+class OfflineTools:
+    """Documents that do not change. numbered: for the v2 protocol."""
+
+    def __init__(self, numbered: bool = False):
+        self.numbered_web = numbered
+        self.stats = {"searches": 0, "opens": 0}
+
+    def open_logged(self, ids: Sequence[str], words: int) -> List[Tuple[Optional[str], Dict]]:
+        return [(text, {"outcome": "page" if text else "unavailable"}) for text in self.open(ids, words)]
+
+
+class CorpusTools(OfflineTools):
     """The offline search engine of the training. It is a program of its own that runs next to the training (rolemas/corpus.py), because
     all processes of the training share it. address: of that program, like 127.0.0.1:8765."""
 
     PATIENCE = 120.0                    # seconds until an engine that does not answer is given up
 
-    def __init__(self, address: str):
+    def __init__(self, address: str, numbered: bool = False):
+        super().__init__(numbered)
         self.address = address
-        self.stats = {"searches": 0, "opens": 0}
 
     def _ask(self, body: Dict):
         from .corpus import ask
@@ -373,12 +387,12 @@ class CorpusTools:
         return self._ask({"open": list(ids), "words": words})
 
 
-class StaticTools:
+class StaticTools(OfflineTools):
     """search() returns the documents whose text shares the most words with the query; open() returns a document."""
 
-    def __init__(self, docs: Dict[str, str]):
+    def __init__(self, docs: Dict[str, str], numbered: bool = False):
+        super().__init__(numbered)
         self.docs = dict(docs)
-        self.stats = {"searches": 0, "opens": 0}
 
     def search(self, queries: Sequence[str], k: int) -> List[List[Dict]]:
         self.stats["searches"] += len(queries)

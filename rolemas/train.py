@@ -20,6 +20,10 @@ one or two GPUs, where the Planner is trained with LoRA instead.
 One GPU with 80 GB is enough with --take-turns: either the Planner is on it or the Workers and the Aggregator are. With a second
 one, --planner-device cuda:1 saves the moving.
 
+The team works as in the evaluation with the v2 protocol (rolemas/team.py): the Planner can only write numbered lines or DONE, which
+limits the tokens it draws (rolemas/plan_format.py); it is asked whether to go on when the team finds nothing new; the Workers open
+hits by number. Only the search is another one.
+
 Per update: P questions; for each the team starts G times and works for up to cfg.rounds rounds, until the Planner writes DONE;
 on its way every trajectory may be split in two (sampling, rolemas/team.py). Then, with forward passes only
 (rolemas/credit.py): the team scores after every round, what every report is worth to the team, the scores of the reports on their
@@ -32,8 +36,8 @@ matrices and the place of the released model they belong to.) The Aggregator is 
 
 Resume: the full state (both models, fp32 master weights, optimisers, beta history, drift check) is written every
 `save_every` updates to <out>/state and a restart of the same command continues from it. It refuses to do so when the run was begun
-with other questions, with other settings or by an earlier version of this code with other settings: the readings would have learned
-something else.
+with other questions, with other settings, with another protocol or by an earlier version of this code with other settings: the readings
+would have learned something else.
 A non-finite loss or gradient skips the update of that model; three updates in a row with a failure stop the run (stopped.json).
 """
 from __future__ import annotations
@@ -52,6 +56,7 @@ from . import judge as J
 from . import team as T
 from .config import MAY_CHANGE, load_config
 from .data import load_jsonl
+from .plan_format import PROTOCOL
 from .runtime import append_json, build_tools, derive_seed, mean, question_ids
 
 
@@ -98,7 +103,7 @@ def save_models(models, path, with_master=False):
 
 def sample_record(r):
     return {"qid": r.qid, "gold": r.gold, "answers": r.answers, "scores": r.scores, "ended": r.ended, "split": r.split,
-            "replies": [str(reply) for reply in r.chat.replies],
+            "replies": [str(reply) for _, reply, _ in r.decided], "reviews": [t for t, (chat, _, _) in enumerate(r.decided) if chat.review],
             "rounds": [{"plan": rd.lines, "uses": rd.uses, "meta": rd.meta,
                         "workers": [{"subtask": b.subtask, "status": b.status, "forced": b.forced, "contribution": b.contribution,
                                      "alone": b.alone, "expected": b.expected, "readings": b.readings, "advantages": b.advantages,
@@ -109,9 +114,10 @@ def sample_record(r):
 def describe_update(info, rec, left):
     """Printed after the first update: how long the team and its Workers really work, and what the rest of the run will take."""
     steps, tokens, forced, n = info["steps"], info["tokens"], info["forced"], max(1, rec["workers_run"])
-    rounds, ended = info["rounds"], info["ended"]
+    rounds, ended, reviews = info["rounds"], info["ended"], info["reviews"]
     print("  {:.1f} rounds on average (90% within {}, longest {}); ended by DONE {}, by the round limit {}, by the length of the Planner's "
           "conversation {}".format(rounds["mean"], rounds["p90"], rounds["max"], ended["done"], ended["rounds"], ended["length"]))
+    print("  asked {} times whether to go on without new findings, {} times the answer was DONE".format(reviews["asked"], reviews["done"]))
     print("  {} Workers: {:.1f} steps on average (90% within {}, longest {}); conversations of {:.0f} tokens on average (90% within "
           "{}, longest {}); {} of them trained".format(rec["workers_run"], steps.get("mean", 0), steps.get("p90"), steps.get("max"),
                                                        tokens.get("mean", 0), tokens.get("p90"), tokens.get("max"), info["workers_trained"]))
@@ -130,7 +136,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--train-data", required=True, help="JSONL with qid, question and answer")
     ap.add_argument("--dev-data", default="", help="the same with questions that are not trained on: only looked at now and then")
-    ap.add_argument("--search", default="corpus", choices=["corpus", "deepseek", "tavily"])
+    ap.add_argument("--search", default="corpus", choices=["corpus", "deepseek"])
     ap.add_argument("--index", default="", help="address of the offline search engine (python -m rolemas.corpus serve ...)")
     ap.add_argument("--cache", default="", help="web search cache directory (when the web is searched)")
     ap.add_argument("--config", default="", help="JSON file overriding the defaults (configs/default.json)")
@@ -174,7 +180,8 @@ def main():
     questions = "{} questions, {:x}".format(len(train_rows), derive_seed(*(r["qid"] + r["question"] for r in train_rows)))
     if begun:
         record = json.loads((out / "config.json").read_text())
-        before, now = dict(record["config"], training_data=record.get("training_data")), dict(cfg.to_dict(), training_data=questions)
+        before = dict(record["config"], training_data=record.get("training_data"), protocol=record.get("protocol"))
+        now = dict(cfg.to_dict(), training_data=questions, protocol=PROTOCOL)
         other = sorted(k for k in before.keys() | now.keys() if k not in MAY_CHANGE and before.get(k) != now.get(k))
         if other:
             sys.exit("{} was begun with other settings or by an earlier version of the code ({}) and cannot be continued. Delete this "
@@ -185,7 +192,7 @@ def main():
     if args.train_limit:
         train_rows = train_rows[:args.train_limit]
     dev_rows = dev_rows[:cfg.dev_questions]
-    tools, source = build_tools(args.search, args.index, args.cache)
+    tools, source = build_tools(args.search, args.index, args.cache, numbered=True)
 
     def load_policy(path, **how):
         # thinking stays off for every model, in training and in the evaluation of every team
@@ -209,7 +216,7 @@ def main():
         aggregator = load_policy(args.aggregator_model, trainable=False)
     if args.take_turns:
         Turns([models["planner"]], [models["worker"], aggregator])
-    team = T.Team(T.Role(models["planner"]), T.Role(models["worker"]), T.Role(aggregator))
+    team = T.Team(T.Role(models["planner"], structured=True), T.Role(models["worker"]), T.Role(aggregator))
     state = CR.CreditState(cfg)
 
     start, skipped_in_row = 0, 0
@@ -231,7 +238,8 @@ def main():
     elif first:
         for name in ("log.jsonl", "dev.jsonl", "samples.jsonl"):
             (out / name).unlink(missing_ok=True)
-        (out / "config.json").write_text(json.dumps({"config": cfg.to_dict(), "training_data": questions, "args": vars(args)}, indent=1))
+        (out / "config.json").write_text(json.dumps({"config": cfg.to_dict(), "training_data": questions, "protocol": PROTOCOL,
+                                                     "args": vars(args)}, indent=1))
 
     if first:
         for name in ("state.old", "state.tmp"):

@@ -39,7 +39,7 @@ def build_tools(search: str, index: str = "", cache: str = "", max_requests: int
     if search == "corpus":
         if not index:
             raise ValueError("--index is required with --search corpus")
-        return TL.CorpusTools(index), "corpus"
+        return TL.CorpusTools(index, numbered), "corpus"
     web = {"deepseek": TL.NumberedDeepSeekTools if numbered else TL.DeepSeekTools, "tavily": TL.TavilyTools}
     if search in web:
         if not cache:

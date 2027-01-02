@@ -9,6 +9,8 @@ the 2010 film with the Oscar for Best Visual Effects born? (London). Two first-r
     plan B finds nothing         B-a finds nothing again                   B-b finds the film
 
 The Aggregator's probability of "London": 0.01 without a report, 0.10 with the film, 0.75 with the city, 0.80 with both.
+
+Most tests use the v1 protocol, in which a reply can be anything. ReviewTest is about what v2 adds for the credit.
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ from rolemas import prompts as PR
 from rolemas import team as T
 from rolemas import train as TR
 from rolemas.config import Config
+from rolemas.plan_format import Form
 from rolemas.sequences import Conversation, Reply, Sample, Template
 from rolemas.tools import StaticTools
 
@@ -106,7 +109,8 @@ class FakePlanner(Fake):
         self.replies = [list(texts) for texts in (first, second, *later)]        # per round, used in turn
 
     def answer(self, p):
-        texts = self.replies[len(re.findall(r"Round \d+ of at most \d+ is over", p))]
+        over = re.findall(r"Round (\d+) of (?:at most \d+ is over|\d+ added no new)", p)        # the second one is a review
+        texts = self.replies[int(over[-1]) if over else 0]
         texts.append(texts.pop(0))
         return texts[-1]
 
@@ -201,12 +205,12 @@ class Coins:
 class World:
     """One question played through, with everything the tests look at."""
 
-    def __init__(self, planner=None, n=2, on_plan=None, greedy=False, coins=(True,) * 9, **kw):
+    def __init__(self, planner=None, n=2, on_plan=None, greedy=False, coins=(True,) * 9, v2=False, **kw):
         self.cfg = make_cfg(**kw)
         self.planner, self.worker, self.aggregator = planner or FakePlanner(), FakeWorker(), FakeAggregator()
-        self.team = T.Team(T.Role(self.planner), T.Role(self.worker), T.Role(self.aggregator))
+        self.team = T.Team(T.Role(self.planner, structured=v2), T.Role(self.worker), T.Role(self.aggregator))
         starts = [T.Rollout("q1", QUESTION, "London") for _ in range(n)]
-        self.group = T.run_team(starts, self.team, StaticTools(DOCS), self.cfg, "corpus", greedy,
+        self.group = T.run_team(starts, self.team, StaticTools(DOCS, v2), self.cfg, "corpus", greedy,
                                 None if greedy else Coins(*coins), on_plan)
 
     def credit(self, beta=0.0, update=5):
@@ -636,6 +640,90 @@ class CreditTest(unittest.TestCase):
         self.assertEqual(info["aggregator_passes"], 4 + 2)
         _, _, info, _ = World(planner_credit="shared").credit()
         self.assertEqual(info["aggregator_passes"], 4)                   # nothing extra when the Planner credit does not need it
+
+
+class ReviewTest(unittest.TestCase):
+    """The v2 protocol: a team that finds nothing new is reviewed in a conversation of its own, and the reply there is the Planner's decision."""
+    NOTHING, AGAIN = "1. Search the question itself", "1. Search the question itself once more"
+    FILM, CITY = "1. Which film won Best Visual Effects in 2010", "1. The film is Inception, find where its director was born (uses report 3.1)"
+
+    def trained(self, w):
+        """The Planner's sequences: what it had seen, the replies that are trained in it with their credits, and their formats."""
+        _, _, info, _ = w.credit()
+        rows = [s for s in w.samples if s.role == "planner"]
+        for s in rows:
+            self.assertEqual(sorted(s.forms), [a for a, _, _ in s.replies])
+        scale = info["planner_scale"]
+        return [(text_of(s.ids[:s.replies[0][0]]), [(text_of(s.ids[a:e]), round(adv * scale, 6)) for a, e, adv in s.replies],
+                 [s.forms[a] for a, _, _ in s.replies]) for s in rows], info
+
+    def test_every_reply_is_trained_where_it_was_written(self):
+        w = World(FakePlanner([self.NOTHING], [self.AGAIN, self.NOTHING], ["MORE\n" + self.FILM, "DONE"], [self.CITY], ["DONE"]),
+                  v2=True, rounds=20, split_prob=0.0)
+        (a,), (b,) = w.group
+        self.assertEqual([len(r.rounds) for r in (a, b)], [4, 2])
+        self.assertEqual([[c.review for c, _, _ in r.decided] for r in (a, b)], [[False, False, True, False, False], [False, False, True]])
+        self.assertEqual([str(reply) for _, reply, _ in a.decided], [self.NOTHING, self.AGAIN, "MORE\n" + self.FILM, self.CITY, "DONE"])
+        rows, info = self.trained(w)
+        self.assertEqual([round(x, 6) for x in a.scores], [0.01, 0.01, 0.10, 0.80])
+        first, later, review = Form(False, 2, 256), Form(True, 2, 256), Form(True, 2, 256, True)
+        # the plan after MORE is worth what it and the next round add to stopping there; DONE is worth nothing, in a review, too
+        self.assertEqual([(replies, forms) for _, replies, forms in rows], [
+            ([(self.NOTHING, 0.79), (self.AGAIN, 0.79)], [first, later]), ([("MORE\n" + self.FILM, 0.79)], [review]), ([(self.CITY, 0.70), ("DONE", 0.0)], [later] * 2),
+            ([(self.NOTHING, -0.79), (self.NOTHING, 0.0)], [first, later]), ([("DONE", 0.0)], [review])])
+        seen = [prompt for prompt, _, _ in rows]
+        self.assertTrue(all("You lead a research team" in p for p in (seen[0], seen[2], seen[3])))
+        self.assertTrue(all("reviewing stalled research" in p and "You lead a research team" not in p for p in (seen[1], seen[4])))
+        # the conversation that is opened again holds everything that was said, and the plan without the word MORE
+        self.assertIn("<|assistant|>" + self.NOTHING, seen[2])
+        self.assertIn("<|assistant|>" + self.FILM, seen[2])
+        self.assertNotIn("MORE", seen[2])
+        self.assertEqual(seen[2].count("is over"), 3)
+        self.assertEqual(w.samples[-5].ids[-1], END)            # the message that was answered in the review is not left in the first one
+        self.assertEqual(info["reviews"], {"asked": 2, "done": 1})
+        self.assertEqual((info["planner_samples"], info["malformed"], info["plans_cut"]), (8, 0, 0))
+
+    def test_a_review_can_be_decided_twice(self):
+        w = World(FakePlanner([self.NOTHING], [self.AGAIN], ["MORE\n" + self.FILM, "DONE"], ["DONE"]), n=1, v2=True, rounds=20, coins=(False, True))
+        (a, b), = w.group
+        self.assertEqual([(r.split, r.ended, len(r.rounds)) for r in (a, b)], [(2, "done", 3), (2, "done", 2)])
+        rows, info = self.trained(w)
+        # MORE against DONE from the same state: 0.10 - 0.01, and each half counts half; what was decided before the split belongs to both
+        # and is trained once
+        norm = (1 + 1 + 0.5 * 3) / 5
+        self.assertEqual([[(text, round(x * norm, 6)) for text, x in replies] for _, replies, _ in rows],
+                         [[(self.NOTHING, 0.0), (self.AGAIN, round((0.10 + 0.01) / 2 - 0.01, 6))], [("MORE\n" + self.FILM, 0.045)], [("DONE", 0.0)], [("DONE", -0.045)]])
+        self.assertEqual(rows[1][0], rows[3][0])                # the same question to both
+        self.assertEqual(info["reviews"], {"asked": 2, "done": 1})
+
+    def test_a_split_right_after_a_review(self):
+        w = World(FakePlanner([self.NOTHING], [self.AGAIN], ["MORE\n" + self.FILM], [self.CITY, "DONE"], ["DONE"]), n=1, v2=True, rounds=20,
+                  coins=(False, False, True))
+        (a, b), = w.group
+        self.assertEqual([(r.split, len(r.rounds)) for r in (a, b)], [(3, 4), (3, 3)])
+        rows, _ = self.trained(w)
+        self.assertEqual([[text for text, _ in replies] for _, replies, _ in rows],
+                         [[self.NOTHING, self.AGAIN], ["MORE\n" + self.FILM], [self.CITY, "DONE"], ["DONE"]])
+        self.assertEqual(rows[2][0], rows[3][0])                # both go on in the usual conversation, each in its own
+        self.assertIn("You lead a research team", rows[3][0])
+        self.assertIsNot(a.decided[3][0], b.decided[3][0])
+        self.assertIs(a.decided[2][0], b.decided[2][0])
+
+    def test_the_readings_see_the_start_of_the_worker(self):
+        second = SECOND[:3] + SECOND[2:3]                       # the last one would open a page that its search does not find
+        w = World(FakePlanner(second=second), v2=True)
+        r = w.group[0][0]
+        b = r.rounds[0].blocks[0]
+        self.assertIn("To read [2], write <open>2</open>", text_of(b.chat.ids))
+        self.assertIn("[1] film\n", text_of(b.chat.ids))
+        self.assertIn("Page [1]:\nInception won", text_of(b.chat.ids))
+        alone, = unpack([Sample("worker", b.chat.ids, reads=[T.alone_read(b, w.worker)])])[1]
+        self.assertEqual([alone], unpack([T.start_sample(r, 0, 0, w.worker, w.cfg, "corpus", True)])[1])
+        # nothing else is different: the example of the first tests has the same credits
+        _, _, info, _ = w.credit()
+        _, _, before, _ = World(FakePlanner(second=second)).credit()
+        self.assertEqual([info[k] for k in ("planner_scale", "worker_scale", "score_mean", "contribution_mean", "status")],
+                         [before[k] for k in ("planner_scale", "worker_scale", "score_mean", "contribution_mean", "status")])
 
 
 class UpdateRoutingTest(unittest.TestCase):
