@@ -101,6 +101,7 @@ nohup bash scripts/run_baselines.sh > baselines.log 2>&1 &
 | `deepseek: it does not accept the key` 或 `the judge ... wrong key` | 检查第 3 步的 key |
 | `... searches in a row found nothing at all` | 搜索接口可能改了格式，把 `.out` 的最后 50 行发给负责人 |
 | `... requests in a row failed` / `did not answer` | 网络问题，恢复后重跑 |
+| `has only told us to wait for ... minutes`（判分时） | 判分一直被限流。过一会儿重跑同一条命令，已经判过的不会重新付费 |
 | `out of memory, continuing with gen_tokens = ...` | 不用管，程序已经自己调小了 |
 | `... holds batches that were made with other settings` | 说明代码或设置中途被改过，先弄清楚改了什么，不要直接删 |
 | 其他报错 | 把 `results/<结果目录>.out` 的最后 50 行发给负责人，不要自己改代码绕过去 |

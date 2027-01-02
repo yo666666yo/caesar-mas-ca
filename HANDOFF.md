@@ -134,6 +134,7 @@ SYSTEMS=ours nohup bash scripts/run_main.sh > main.log 2>&1 &
 | `the account has no balance left` | 请人给 DeepSeek 充值，然后重跑 |
 | `it does not accept the key` / `wrong key` | 检查 key |
 | `... requests in a row failed` / `did not answer`（评测时） | 网络问题，恢复后重跑 |
+| `has only told us to wait for ... minutes`（判分时） | 判分一直被限流。过一会儿重跑同一条命令，已经判过的不会重新付费 |
 | `the search engine did not start` 或 `the search engine at 127.0.0.1:... does not answer`（训练时） | 看 `$RUNS/search_*.log` 的结尾。端口被占就加 `SEARCH_PORT=8766`；显存不够多半是卡上有别的程序 |
 | `out of memory, continuing with gen_tokens = ...` | 不用管，程序已经自己调小了 |
 | 训练时 `CUDA out of memory` 退出 | 加上 `EXTRA="--set gen_tokens=120000 --set planner_gen_tokens=60000 --set train_tokens=8192"` 重跑。这三个数只影响显存和速度，不影响结果 |

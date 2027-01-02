@@ -381,7 +381,7 @@ class JudgeServiceTest(unittest.TestCase):
         import urllib.error
         from unittest.mock import patch
 
-        judge, asked = J.LLMJudge(key_env="ROLEMAS_TEST_KEY", workers=1), []
+        asked = []
 
         def answer(*codes):
             codes = list(codes)
@@ -397,10 +397,10 @@ class JudgeServiceTest(unittest.TestCase):
         for codes, want, n in (((), [True], 1), ((503, 429), [True], 3), ((400,) * 5, [None], 5)):
             asked.clear()
             with answer(*codes):
-                self.assertEqual((judge.grade(item), len(asked)), (want, n))
+                self.assertEqual((J.LLMJudge(key_env="ROLEMAS_TEST_KEY", workers=1).grade(item), len(asked)), (want, n))
         for codes in ((402,), (500,) * 6):
             with answer(*codes), self.assertRaises(self.tools.ServiceError):
-                judge.check()
+                J.LLMJudge(key_env="ROLEMAS_TEST_KEY").check()
 
     def test_a_reply_without_a_verdict_is_asked_for_again(self):
         from unittest.mock import patch
@@ -408,10 +408,112 @@ class JudgeServiceTest(unittest.TestCase):
         items = [{"question": q, "response": q, "answer": q} for q in ("London", "Paris", "Rome")]
         replies = {"London": ["London", "correct: yes"], "Paris": ["correct: no"], "Rome": ["Rome"] * 5}
         judge = J.LLMJudge(key_env="ROLEMAS_TEST_KEY")
-        with patch.object(J.LLMJudge, "_one", lambda j, prompt: replies[next(q for q in replies if q in prompt)].pop(0)):
+        with patch.object(J.LLMJudge, "_one", lambda j, prompt, again: replies[next(q for q in replies if q in prompt)].pop(0)):
             self.assertEqual(judge.grade(items), [True, False, None])
         self.assertEqual((judge.stats["unparsed"], sum(map(len, replies.values()))), (1, 0))
         self.assertEqual(judge.grade([]), [])
+
+
+class JudgeUnderLimitsTest(unittest.TestCase):
+    """A service that refuses requests, and gradings that are stopped. No request leaves the machine, and nobody waits: the clock is ours."""
+
+    def setUp(self):
+        import tempfile
+        import threading
+        from unittest.mock import patch
+
+        from rolemas import tools
+        self.ServiceError, self.now, self.lock = tools.ServiceError, 1000.0, threading.Lock()
+        self.asked, self.open, self.most, self.real_sleep = [], 0, 0, J.time.sleep
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.file = os.path.join(tmp.name, "replies.jsonl")
+        self.items = [{"question": "q{}?".format(i), "response": "r", "answer": "a"} for i in range(40)]
+        for p in (patch.object(J.time, "sleep", self.sleep), patch.object(J.time, "time", lambda: self.now), patch.object(J.urllib.request, "urlopen", self.urlopen),
+                  patch.dict(os.environ, {"ROLEMAS_TEST_KEY": "x"})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.refuse = lambda n: None                # the n-th request -> HTTP status, or (status, seconds to wait)
+        self.reply = lambda prompt: "correct: yes"
+
+    def sleep(self, seconds):
+        with self.lock:
+            self.now += seconds
+
+    def urlopen(self, req, timeout):
+        import contextlib
+        import io
+        import urllib.error
+
+        with self.lock:
+            prompt = json.loads(req.data)["messages"][0]["content"]
+            self.asked.append(prompt)
+            n, self.open = len(self.asked), self.open + 1
+            self.most = max(self.most, self.open)
+        self.real_sleep(0.001)
+        with self.lock:
+            self.open -= 1
+        code = self.refuse(n)
+        if code:
+            code, after = code if isinstance(code, tuple) else (code, None)
+            raise urllib.error.HTTPError(req.full_url, code, "", {"Retry-After": str(after)} if after else {}, None)
+        return contextlib.closing(io.BytesIO(json.dumps({"choices": [{"message": {"content": self.reply(prompt)}}]}).encode()))
+
+    def judge(self, **kw):
+        return J.LLMJudge(key_env="ROLEMAS_TEST_KEY", saved=self.file, **kw)
+
+    def test_too_many_requests_only_make_it_wait(self):
+        self.refuse = lambda n: 429 if n <= 30 or n % 3 == 0 else None
+        judge = self.judge()
+        self.assertEqual(judge.grade(self.items), [True] * 40)
+        self.assertLessEqual(self.most, 4)
+        self.assertGreater(self.now, 1060)                                      # longer and longer, up to a minute
+        self.assertEqual(judge.stats["requests"], len(self.asked))
+        self.assertEqual(judge.stats["told_to_wait"], len(self.asked) - 40)
+
+    def test_the_hours_before_the_grading_do_not_count(self):
+        judge = self.judge()
+        self.now += 50000
+        self.refuse = lambda n: 429 if n == 1 else None
+        self.assertEqual(judge.grade(self.items[:1]), [True])
+
+    def test_it_waits_as_long_as_the_service_says(self):
+        self.refuse = lambda n: (429, 17) if n == 1 else 503 if n == 2 else None
+        self.judge(workers=1).grade(self.items[:1])
+        self.assertEqual((len(self.asked), self.now), (3, 1000 + 17 + 34))
+
+    def test_it_gives_up_when_no_reply_comes_for_an_hour(self):
+        self.refuse = lambda n: 429
+        with self.assertRaisesRegex(self.ServiceError, "told us to wait"):
+            self.judge().grade(self.items)
+        self.assertTrue(4600 < self.now < 5000, self.now)
+
+    def test_a_grading_that_was_stopped_goes_on_and_pays_nothing_twice(self):
+        self.reply = lambda prompt: "correct: " + ("yes" if "q7?" in prompt else "no")
+        self.refuse = lambda n: 402 if n > 12 else None
+        with self.assertRaisesRegex(self.ServiceError, "no balance left"):
+            self.judge().grade(self.items)
+        self.assertLessEqual(len(self.asked), 12 + 4)                           # the others were not even sent
+        with open(self.file, "ab") as f:
+            f.write('{"key": "x", "reply": "cut off in a \u5b57'.encode()[:-1])
+        self.refuse, paid, self.asked = lambda n: None, self.asked[:12], []
+        judge = self.judge()
+        self.assertEqual((len(judge.replies), judge.grade(self.items)), (12, [i == 7 for i in range(40)]))
+        self.assertEqual((len(self.asked), judge.stats["from_disk"], set(self.asked) & set(paid)), (28, 12, set()))
+        self.asked, judge = [], self.judge()                                    # everything is there, also what came after the line that was cut off
+        self.assertEqual((judge.grade(self.items), self.asked), ([i == 7 for i in range(40)], []))
+
+    def test_a_reply_without_a_verdict_is_saved_as_what_it_is(self):
+        replies = ["London", "still London", "correct: yes"]
+        self.reply = lambda prompt: replies[len(self.asked) - 1]
+        self.assertEqual(self.judge().grade(self.items[:1]), [True])
+        self.assertEqual([J.REMINDER in p for p in self.asked], [False, True, True])
+        self.assertEqual((self.judge().grade(self.items[:1]), len(self.asked)), ([True], 3))
+
+    def test_the_first_request_is_never_answered_from_the_file(self):
+        self.judge().check()
+        self.judge().check()
+        self.assertEqual((len(self.asked), os.path.exists(self.file)), (2, False))
 
 
 class AccuracyByRoundTest(unittest.TestCase):

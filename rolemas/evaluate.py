@@ -198,6 +198,7 @@ def main():
     ap.add_argument("--judge-url", default=J.DEEPSEEK_URL)
     ap.add_argument("--judge-model", default=J.DEEPSEEK_MODEL)
     ap.add_argument("--judge-key-env", default=J.DEEPSEEK_KEY_ENV)
+    ap.add_argument("--judge-workers", type=int, default=4, help="requests to the judge at the same time")
     ap.add_argument("--all-gaia", action="store_true", help="include questions with attached files (not readable)")
     ap.add_argument("--subset", default=os.path.join("data", "browsecomp_eval300_seed2027.json"), help="BrowseComp: file with the row "
                                                                                                        "numbers of the fixed questions")
@@ -235,8 +236,9 @@ def main():
     tools, source = build_tools(args.search, args.index, args.cache, args.max_requests)
     judge = None
     if args.judge == "deepseek" and not args.share:
-        judge = J.LLMJudge(args.judge_url, args.judge_model, args.judge_key_env)
-        judge.check()
+        judge = J.LLMJudge(args.judge_url, args.judge_model, args.judge_key_env, workers=args.judge_workers, saved=out / "judge_replies.jsonl")
+        if not judge.replies:                           # else the grading has begun before, and goes on
+            judge.check()
     parts = out / "parts"
     same_settings(parts, dict({k: getattr(args, k) for k in ("planner_model", "worker_model", "aggregator_model", "planner_thinking",
                                                              "planner_max_new", "mode", "search", "batch", "seed")},
